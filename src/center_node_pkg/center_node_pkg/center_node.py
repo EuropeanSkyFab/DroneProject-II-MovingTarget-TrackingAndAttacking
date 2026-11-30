@@ -147,10 +147,12 @@ class CenterNode(Node):
         self.latest_plan_targets = {} 
         self.last_plan_times = {}  # 每个飞机的规划时间戳
         self.latest_plan_actions = {}  # 最近规划点对应的动作标签
+        self.plan_drop_count = {}      # 每个飞机因时间戳问题被丢弃的规划点累计次数
         for d_id in self.swarm_config:
             self.latest_plan_targets[d_id] = None
             self.last_plan_times[d_id] = 0.0
             self.latest_plan_actions[d_id] = ""
+            self.plan_drop_count[d_id] = 0
         
         # 基础变量
         self.last_vision_time = 0.0 # 计时变量
@@ -189,7 +191,15 @@ class CenterNode(Node):
         
         # 延迟阈值（秒），用于检测数据的时效与可信度（按需修改）
         self.max_vision_delay = 0.5     # 视觉模块数据的时效
-        self.max_plan_delay = 0.8      # 规划模块数据的时效
+        self.max_plan_delay = 0.8      # 规划模块数据的时效（判"过期"：数据是否已失真）
+        # 规划数据"超前"阈值（判"时钟是否可信"）。两者性质不同：
+        #   过期 = 数据本身旧了，坐标可能已经偏，容忍度是链路延迟，可以放宽到秒级；
+        #   超前 = 时间标签比现在还新，同机同钟下正常只可能是亚毫秒抖动，
+        #          一旦超过几十毫秒，就说明时钟跳变、单位换算错误或时钟域不一致。
+        # 因此超前阈值应比过期阈值严得多，并与它相互独立。
+        self.max_plan_future = 0.2     # 允许的超前量（秒）
+        # 链路失效（Failsafe）统一口径：与桥接的 heartbeat_timeout 一致（接口规范 §4.2）
+        self.HEARTBEAT_TIMEOUT = 1.5   # 与桥接断联判定一致，全系统统一 1.5s
         
         # 检测内存的老数据，以便后续清出
         self.last_plan_time = 0.0 # 记录最后一次收到规划数据的时间
@@ -401,8 +411,34 @@ class CenterNode(Node):
                 
             msg_time = data.get("stamp", 0.0)
             current_time = self.get_clock().now().nanoseconds / 1e9
-            
-            if current_time - msg_time > self.max_plan_delay:
+
+            # ★ 时间戳安检：原来这里静默 return，规划点被丢掉时没有任何线索。
+            #   现在分三种情况留日志：缺时间戳、过期、超前（时钟不同步）。
+            #   约定：规划发的 stamp 应是「它把这条消息发出来」的时刻（发布时刻），
+            #   中枢只关心消息新鲜度，不再把「数据源头时刻」当作新鲜度使用。
+            if not isinstance(msg_time, (int, float)) or not math.isfinite(msg_time) or msg_time <= 0.0:
+                self.plan_drop_count[drone_id] = self.plan_drop_count.get(drone_id, 0) + 1
+                self.get_logger().warn(
+                    f"[规划] {drone_id} 时间戳无效（stamp={msg_time}），已丢弃；"
+                    f"累计 {self.plan_drop_count[drone_id]} 次",
+                    throttle_duration_sec=2.0)
+                return
+
+            age = current_time - msg_time
+            if age > self.max_plan_delay:
+                self.plan_drop_count[drone_id] = self.plan_drop_count.get(drone_id, 0) + 1
+                self.get_logger().warn(
+                    f"[规划] {drone_id} 数据过期 {age:.2f}s > {self.max_plan_delay}s，已丢弃；"
+                    f"累计 {self.plan_drop_count[drone_id]} 次",
+                    throttle_duration_sec=1.0)
+                return
+            if age < -self.max_plan_future:
+                self.plan_drop_count[drone_id] = self.plan_drop_count.get(drone_id, 0) + 1
+                self.get_logger().warn(
+                    f"[规划] {drone_id} 时间戳超前 {-age:.2f}s > {self.max_plan_future}s"
+                    f"（时钟跳变/单位错误/时钟域不一致？），已丢弃；"
+                    f"累计 {self.plan_drop_count[drone_id]} 次",
+                    throttle_duration_sec=2.0)
                 return
                 
             x = float(data.get("x", 0.0))
@@ -608,7 +644,7 @@ class CenterNode(Node):
         #    清空后 my_state 为 None，对应分支不再下发；且 last_state_time 停止刷新，
         #    下面的链路监控才能真正报出 WEAK / LOST。
         for d_id in self.swarm_config:
-            if time.time() - getattr(self, f'last_state_time_{d_id}', 0.0) > 2.0:
+            if time.time() - getattr(self, f'last_state_time_{d_id}', 0.0) > self.HEARTBEAT_TIMEOUT:
                 self.drone_states[d_id] = None
         
 # ========================= 单层扁平化状态机分发（多机并发版） ===========================
@@ -846,12 +882,15 @@ class CenterNode(Node):
             status.hardware_id = drone_id
             delay = time.time() - getattr(self, f'last_state_time_{drone_id}', 0.0)
 
+            # 阈值口径：GOOD->WEAK 在 0.2s，WEAK->LOST 在 HEARTBEAT_TIMEOUT（1.5s），
+            # 与桥接断联 failsafe 同源。LOST 必须与真正的失控保护同时发生，
+            # 否则课题三会看到「已报 LOST 但飞机仍可控」的矛盾状态，误判该换机。
             if delay < 0.2:
                 status.level = DiagnosticStatus.OK
                 status.name = "Link Status: GOOD"
                 status.message = "All systems nominal"
                 rssi = -55
-            elif delay < 0.8:
+            elif delay < self.HEARTBEAT_TIMEOUT:
                 status.level = DiagnosticStatus.WARN
                 status.name = "Link Status: WEAK"
                 status.message = "Link degraded"
