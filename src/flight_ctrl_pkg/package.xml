@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>flight_ctrl_pkg</name>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
   <description>课题二飞控调试与 uXRCE-DDS 桥接模块：PX4 控制转换、状态回传、相机桥接与动力学标定</description>
   <maintainer email="hkw@todo.todo">hkw</maintainer>
   <license>Apache-2.0</license>
