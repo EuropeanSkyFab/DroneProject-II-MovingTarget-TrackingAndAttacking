@@ -29,7 +29,7 @@ def _quat_xyzw_to_mat(qx, qy, qz, qw):
 
 
 def test_pos_vel_roundtrip():
-    for ox, oy in [(0.0, 0.0), (0.0, 2.0), (0.0, 4.0)]:
+    for ox, oy in [(0.0, 0.0), (0.0, 3.0), (0.0, 6.0)]:
         x, y, z = 12.5, -7.3, 8.2
         n, e, d = enu_to_ned_pos(x, y, z, ox, oy)
         assert math.isclose(n, y - oy, abs_tol=1e-7)
@@ -216,3 +216,52 @@ def test_versioned_px4_topic_and_battery_compat():
     assert versioned_px4_topic('', '/fmu/out/vehicle_local_position', _V1) == '/fmu/out/vehicle_local_position_v1'
     assert versioned_px4_topic('/px4_1', '/fmu/out/vehicle_status', _V5) == '/px4_1/fmu/out/vehicle_status_v5'
     assert versioned_px4_topic('px4_2', 'fmu/in/vehicle_command', _V1) == '/px4_2/fmu/in/vehicle_command_v1'
+
+
+def test_default_track_45ms_shadow_ff_accel():
+    # 非交战常规档 (TRACK/HOVER/RETURN) 上限提高至 4.5 m/s (max_step_default=0.225 @20Hz -> 0.09 m @50Hz)
+    sh, vel, acc = compute_shadow_ff_accel(
+        (0.0, 0.0, -8.0),
+        (0.0, 0.0, -8.0),
+        (0.5, 0.0, -8.0),
+        (4.0, 0.0, 0.0),
+        prev_vel_cmd_ned=(3.8, 0.0, 0.0),
+        prev_acc_cmd_ned=(0.0, 0.0, 0.0),
+        dt=0.02,
+        max_step=0.09,
+        max_tether=0.9,
+        max_speed=4.5,
+        gain_p=0.40,
+        deadband_m=0.22,
+        max_vz_up=3.0,
+        max_vz_dn=2.5,
+        max_acc_hor=5.0,
+        max_acc_vert=3.5,
+    )
+    assert math.hypot(sh[0], sh[1]) <= 0.09 + 1e-6
+    assert 3.9 <= vel[0] <= 4.5 + 1e-6
+    assert abs(acc[0]) <= 5.0 + 1e-6
+
+    # 大阶跃下 4.5 m/s 常规档仍严格受 0.09m/tick、0.9m 拴绳与 4.5 m/s 速度钳位约束
+    sh_far, vel_far, acc_far = compute_shadow_ff_accel(
+        (0.0, 0.0, -8.0),
+        (0.0, 0.0, -8.0),
+        (30.0, 0.0, -8.0),
+        (0.0, 0.0, 0.0),
+        prev_vel_cmd_ned=(0.0, 0.0, 0.0),
+        prev_acc_cmd_ned=(0.0, 0.0, 0.0),
+        dt=0.02,
+        max_step=0.09,
+        max_tether=0.9,
+        max_speed=4.5,
+        gain_p=0.40,
+        deadband_m=0.22,
+        max_vz_up=3.0,
+        max_vz_dn=2.5,
+        max_acc_hor=5.0,
+        max_acc_vert=3.5,
+    )
+    assert math.isclose(sh_far[0], 0.09, abs_tol=1e-6)
+    assert math.hypot(sh_far[0], sh_far[1]) <= 0.9 + 1e-6
+    assert math.isclose(math.hypot(vel_far[0], vel_far[1]), 4.5, abs_tol=1e-6)
+    assert math.hypot(acc_far[0], acc_far[1]) <= 5.0 + 1e-6

@@ -6,7 +6,7 @@ package_name = 'flight_ctrl_pkg'
 
 setup(
     name=package_name,
-    version='0.1.0',
+    version='0.2.0',
     packages=find_packages(exclude=['test']),
     data_files=[
         ('share/ament_index/resource_index/packages',
@@ -28,7 +28,8 @@ setup(
             glob(os.path.join('sim', 'models', 'arena_assets', 'materials', 'textures', '*.png'))),
         (os.path.join('share', package_name, 'scripts'),
             glob(os.path.join('scripts', '*.sh'))
-            + glob(os.path.join('scripts', '*.params'))),
+            + glob(os.path.join('scripts', '*.params'))
+            + glob(os.path.join('scripts', '*.mavlink'))),
     ],
     install_requires=['setuptools'],
     zip_safe=True,

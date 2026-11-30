@@ -85,7 +85,7 @@ class Px4BridgeNode(Node):
         self.declare_parameter('offset_y', 0.0)
         self.declare_parameter('control_hz', 50.0)
         # 保留 max_step_* 为 20Hz 等效参考步长，运行频率变化时自动换算 m/s 上限以保持完全兼容
-        self.declare_parameter('max_step_default', 0.14)
+        self.declare_parameter('max_step_default', 0.225)
         self.declare_parameter('max_step_intercept', 0.38)
         self.declare_parameter('max_step_attack', 0.62)
         self.declare_parameter('heartbeat_timeout', 1.5)

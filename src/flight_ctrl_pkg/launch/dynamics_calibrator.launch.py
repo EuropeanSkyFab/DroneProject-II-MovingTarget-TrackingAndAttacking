@@ -8,13 +8,15 @@ from launch_ros.actions import Node
 
 def generate_launch_description():
     drone_id = LaunchConfiguration('drone_id')
+    px4_ns = LaunchConfiguration('px4_ns')
     cruise_alt = LaunchConfiguration('cruise_alt')
     step_dist = LaunchConfiguration('step_dist')
 
     return LaunchDescription([
         DeclareLaunchArgument('drone_id', default_value='drone_1'),
+        DeclareLaunchArgument('px4_ns', default_value=''),
         DeclareLaunchArgument('cruise_alt', default_value='8.0'),
-        DeclareLaunchArgument('step_dist', default_value='20.0'),
+        DeclareLaunchArgument('step_dist', default_value='45.0'),
         Node(
             package='flight_ctrl_pkg',
             executable='dynamics_calibrator',
@@ -22,6 +24,7 @@ def generate_launch_description():
             output='screen',
             parameters=[{
                 'drone_id': drone_id,
+                'px4_ns': px4_ns,
                 'cruise_alt': cruise_alt,
                 'step_dist': step_dist,
             }],
