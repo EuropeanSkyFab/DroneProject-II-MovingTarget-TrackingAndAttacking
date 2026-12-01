@@ -307,8 +307,21 @@ class SwarmRunner:
         env = os.environ.copy()
         models_dir = os.path.join(c.px4_dir, "Tools/simulation/gz/models")
         worlds_dir = os.path.join(c.px4_dir, "Tools/simulation/gz/worlds")
+        # 把桥接包的 sim 资源目录也加进来：敌机模型 red_target_uav 在那边。
+        # 不加的话，敌机控制台 create model://red_target_uav 会解析失败。
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        sim_dirs = [
+            os.path.join(repo, "src", "flight_ctrl_pkg", "sim", "models"),
+            os.path.join(repo, "src", "flight_ctrl_pkg", "sim", "worlds"),
+            os.path.join(repo, "install", "flight_ctrl_pkg", "share",
+                         "flight_ctrl_pkg", "sim", "models"),
+            os.path.join(repo, "install", "flight_ctrl_pkg", "share",
+                         "flight_ctrl_pkg", "sim", "worlds"),
+        ]
+        sim_dirs = [d for d in sim_dirs if os.path.isdir(d)]
         old = env.get("GZ_SIM_RESOURCE_PATH", "")
-        env["GZ_SIM_RESOURCE_PATH"] = ":".join([p for p in (models_dir, worlds_dir, old) if p])
+        env["GZ_SIM_RESOURCE_PATH"] = ":".join(
+            [p for p in ([models_dir, worlds_dir] + sim_dirs + [old]) if p])
         if not c.gz_keep_display:
             env.pop("DISPLAY", None)          # 与学长脚本一致：无头
         return env
