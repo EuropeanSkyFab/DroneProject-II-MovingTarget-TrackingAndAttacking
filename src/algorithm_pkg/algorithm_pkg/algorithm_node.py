@@ -524,7 +524,7 @@ class AlgorithmNode(Node):
             self._publish_plan(drone_id, now, result)
 
     def _publish_plan(self, drone_id: str, now: float, result) -> None:
-        """发布接口 C；``stamp`` 用该帧规划所用数据的源头时刻。"""
+        """发布接口 C；``stamp`` 用发布时刻，``source_stamp`` 用数据源头时刻。"""
         data = payload(drone_id, now, result)
         self._plan_pubs[drone_id].publish(
             String(data=json.dumps(data, ensure_ascii=False))

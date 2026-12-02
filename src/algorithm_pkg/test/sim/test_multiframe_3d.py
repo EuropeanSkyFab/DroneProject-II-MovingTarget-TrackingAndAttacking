@@ -6,7 +6,7 @@ TRACK 跟随三维预测点。z 变化超过 3D 阈值，过程图自动使用 3
 图表由 ``scenario_chart`` fixture 在用例结束后生成。
 """
 
-from math import hypot, radians
+from math import hypot
 
 import pytest
 
@@ -16,16 +16,8 @@ from algorithm_pkg.adapter_core import (
     plan_drone,
     should_publish,
 )
-from algorithm_pkg.plan_params import PlanParams
+from support.params import PRODUCTION_PARAMS
 
-BASELINE_PARAMS = PlanParams(
-    v_max=4.50,
-    v_max_intercept=7.60,
-    v_max_attack=14.80,
-    a_max=9.79,
-    yaw_rate_max=radians(172.4),
-    max_step=0.74,
-)
 
 DT = 0.05
 T_START = 100.0
@@ -59,11 +51,11 @@ def _step_toward(own, point, limit: float):
 def test_multiframe_3d_target_climb(measured, scenario_chart):
     """场景：目标 (20,0,5) 向东 2 m/s、向上 2 m/s，己方 (0,0,5)，TRACK 6 s。
 
-    预期：级别保持 NORMAL；己方和发点的 z 都上升，z 跨度超过 0.5 m；
-    发点跟预测点，最终距离缩小。
+    预期：级别保持 NORMAL；己方和发点的 z 都上升，z 跨度超过 3 m
+    （3D 图阈值 0.5 m，自动出 __3d 图）；发点跟预测点，最终距离缩小。
     """
     buffer = TargetBuffer()
-    runtime = DroneRuntime.create(BASELINE_PARAMS)
+    runtime = DroneRuntime.create(PRODUCTION_PARAMS)
     own = OWN_START
     frames = []
     distances = []
@@ -71,7 +63,7 @@ def test_multiframe_3d_target_climb(measured, scenario_chart):
     scenario_chart.configure(
         headline="3D 爬升目标：TRACK 跟预测点，高度从 5 m 升到 17 m",
         subtitle="目标 (20,0,5) 向东 2 m/s、向上 2 m/s；己方从 (0,0,5) 起飞；"
-                 "参数：固定基线 v_max=4.50 m/s，max_step=0.74 m/帧。",
+                 "参数：生产基线 v_max=4.50 m/s，TRACK 步长 0.14 m/帧。",
     )
 
     total = int(round(DURATION / DT)) + 1
@@ -82,7 +74,7 @@ def test_multiframe_3d_target_climb(measured, scenario_chart):
         buffer.offer(now, truth, now)
         target = buffer.predict(now, max_age=1.0, max_speed=15.0)
         result = plan_drone(
-            runtime, "TRACK", own, target, now, now, BASELINE_PARAMS
+            runtime, "TRACK", own, target, now, now, PRODUCTION_PARAMS
         )
         assert should_publish(result)
         assert result.level == "NORMAL"
@@ -100,7 +92,7 @@ def test_multiframe_3d_target_climb(measured, scenario_chart):
             own_truth=own,
         )
         if result.point is not None:
-            own = _step_toward(own, result.point, BASELINE_PARAMS.v_max * DT)
+            own = _step_toward(own, result.point, PRODUCTION_PARAMS.v_max * DT)
 
     own_z = [own[2] for _t, own, _truth, _result in frames]
     point_z = [
@@ -108,8 +100,8 @@ def test_multiframe_3d_target_climb(measured, scenario_chart):
         for _t, _own, _truth, result in frames
         if result.point is not None
     ]
-    assert max(own_z) - min(own_z) > 5.0
-    assert max(point_z) - min(point_z) > 5.0
+    assert max(own_z) - min(own_z) > 3.0
+    assert max(point_z) - min(point_z) > 3.0
     assert frames[-1][0] == pytest.approx(DURATION)
     assert distances[-1] < distances[0]
 

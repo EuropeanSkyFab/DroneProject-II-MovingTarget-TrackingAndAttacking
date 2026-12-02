@@ -583,12 +583,17 @@ def should_publish(result: PlanResult) -> bool:
 def payload(drone_id: str, now: float, result: PlanResult) -> dict:
     """把 ``PlanResult`` 变成接口 C 的 JSON 字典。
 
-    ``stamp`` 优先用 ``result.source_stamp``（规范第 5 节要求的源头
-    时间戳）；结果没有来源时刻时回落到发布时刻 ``now``，兼容直接调用。
+    ``stamp`` 用输出护栏给出的发布时刻（``result.output_stamp``），
+    没有时回落到 ``now``。中枢用这个字段判断消息新鲜度，它回答的是
+    “这条消息什么时候发出来的”，不是“这帧用了多旧的数据”。
+
+    ``source_stamp`` 单独表示本帧规划实际使用的数据源头时刻（目标采样
+    或己方状态）。它只用于溯源，不参与中枢的新鲜度判断；没有来源时刻
+    时不带这个字段。
 
     Args:
         drone_id: 例如 ``"drone_1"``。
-        now: 发布时刻的 ROS 时钟，秒；只在没有源头时刻时使用。
+        now: 发布时刻的 ROS 时钟，秒；只在没有 ``output_stamp`` 时使用。
         result: 已通过护栏、``point`` 非空的结果。
 
     Returns:
@@ -598,8 +603,8 @@ def payload(drone_id: str, now: float, result: PlanResult) -> dict:
     if point is None:
         raise ValueError("payload() 需要 result.point 非空")
 
-    stamp = result.source_stamp if result.source_stamp is not None else now
-    return {
+    stamp = result.output_stamp if result.output_stamp is not None else now
+    data = {
         "drone_id": drone_id,
         "stamp": float(stamp),
         "x": float(point[0]),
@@ -607,6 +612,9 @@ def payload(drone_id: str, now: float, result: PlanResult) -> dict:
         "z": float(point[2]),
         "action": result.action,
     }
+    if result.source_stamp is not None:
+        data["source_stamp"] = float(result.source_stamp)
+    return data
 
 
 def level_transition(previous: str, result: PlanResult) -> Optional[str]:

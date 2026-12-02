@@ -207,8 +207,8 @@ def test_payload_falls_back_to_now_without_source(measured):
 def test_plan_carries_target_source_stamp(measured):
     """场景：目标源头 stamp=100.0，规划在 now=100.05 发布。
 
-    预期：结果的 source_stamp 和接口 C 的 stamp 都是 100.0，
-    不是发布时刻 100.05。规范第 5 节要求“源头时间戳”。
+    预期：接口 C 的 stamp 是发布时刻 100.05，source_stamp 是源头时刻
+    100.0。中枢按前者判断新鲜度，后者只用于溯源。
     """
     params = _params()
     runtime = DroneRuntime.create(params)
@@ -220,13 +220,15 @@ def test_plan_carries_target_source_stamp(measured):
     measured(f"source_stamp={result.source_stamp}")
     assert result.source_stamp == pytest.approx(100.0)
     data = payload("drone_1", 100.05, result)
-    assert data["stamp"] == pytest.approx(100.0)
+    assert data["stamp"] == pytest.approx(100.05)
+    assert data["source_stamp"] == pytest.approx(100.0)
 
 
 def test_hover_uses_ego_source_stamp(measured):
     """场景：HOVER 不发目标点，发己方当前位置。
 
-    预期：source_stamp 取己方状态的源头时刻，不是发布时刻。
+    预期：接口 C 的 stamp 用发布时刻 100.0，source_stamp 取己方状态的
+    源头时刻 99.0。
     """
     params = _params()
     runtime = DroneRuntime.create(params)
@@ -236,7 +238,9 @@ def test_hover_uses_ego_source_stamp(measured):
     assert should_publish(result)
     measured(f"source_stamp={result.source_stamp}")
     assert result.source_stamp == pytest.approx(99.0)
-    assert payload("drone_1", 100.0, result)["stamp"] == pytest.approx(99.0)
+    data = payload("drone_1", 100.0, result)
+    assert data["stamp"] == pytest.approx(100.0)
+    assert data["source_stamp"] == pytest.approx(99.0)
 
 
 def test_payload_rejects_missing_point(measured):

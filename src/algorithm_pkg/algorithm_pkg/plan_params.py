@@ -5,7 +5,8 @@
 
 launch 按本机实测能力配置（``x500_down_cam``）：
 ``V_cruise=4.50``（实测 5.49，保守取值）、``V_intercept=7.60``、
-``V_max=14.80``（实测 14.69）、``a_max=9.79``、``yaw=172.4°/s``。
+``V_attack=12.40``（与桥接 ATTACK 档一致；本机实测峰值 14.69 只作参考）、
+``a_max=9.79``、``yaw=172.4°/s``。
 学长理论值 ``23.59 / 10.82 / 185.2`` 保留为常量只作参考，本仿真不可达。
 实测数据见 ``docs/算法测试基本方法.md`` 第 8 章。
 """
@@ -40,7 +41,8 @@ class PlanParams:
         v_max_intercept: INTERCEPT 速度上限，米/秒；代码兜底 6.0，
             launch 用 7.60（桥接 INTERCEPT 档 0.38×20）。
         v_max_attack: ATTACK 速度上限，米/秒；代码兜底 6.0，
-            launch 用本机实测 14.80（理论 23.59 不可达，仅注释参考）。
+            launch 用 12.40（与桥接 ATTACK 档一致；本机实测峰值
+            14.69 和理论 23.59 只作参考）。
         a_max: 最大水平加速度，米/秒²；代码兜底 2.0，
             launch 用本机实测 9.79。参与 ``solve_intercept`` 的
             最小转弯半径判定 ``R_min = max(v²/a_max, v/yaw_rate_max)``，
@@ -83,7 +85,7 @@ class PlanParams:
             输出护栏按模式决定。
     """
 
-    # ! 代码兜底仍是宪章值；launch 现在用学长理论值。理论值不是本机实测。
+    # ! 代码兜底仍是宪章值；launch 用本机实测口径。理论值不是本机实测。
     v_max: float = CHARTER_V_MAX
     v_max_intercept: float = CHARTER_V_MAX
     v_max_attack: float = CHARTER_V_MAX

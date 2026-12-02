@@ -5,7 +5,7 @@
 fixture 在用例结束后生成。
 """
 
-from math import hypot, radians
+from math import hypot
 
 import pytest
 
@@ -15,16 +15,8 @@ from algorithm_pkg.adapter_core import (
     plan_drone,
     should_publish,
 )
-from algorithm_pkg.plan_params import PlanParams
+from support.params import PRODUCTION_PARAMS
 
-BASELINE_PARAMS = PlanParams(
-    v_max=4.50,
-    v_max_intercept=7.60,
-    v_max_attack=14.80,
-    a_max=9.79,
-    yaw_rate_max=radians(172.4),
-    max_step=0.74,
-)
 
 DT = 0.05
 T_START = 100.0
@@ -60,26 +52,28 @@ def test_multiframe_chase_loss_dropout_reacquire(measured, scenario_chart):
     """场景：先追 5 s，目标消失 1.5 s，己方断流 0.5 s，重捕后追上。
 
     设定：目标从 (25,0,10) 以 2 m/s 沿 +x 飞；己方从 (0,0,10) 出发，
-    速度上限 4.5 m/s，每帧最多 0.74 m。5.0～6.5 s 目标流消失；
-    8.0～8.5 s 己方状态消失。目标流消失、己方断流分别用阶段底色 A/B 标出。
+    TRACK 步长 0.14 m/帧（20 Hz 下点流约 2.8 m/s，对 2 m/s 目标的闭合
+    速度只有约 0.8 m/s）。5.0～6.5 s 目标流消失；8.0～8.5 s 己方状态
+    消失。目标流消失、己方断流分别用阶段底色 A/B 标出。
 
     预期：前 5 s 距离持续缩小；丢失后进 L1→L2，保持点不再跟着目标；
-    己方断流进 L3，不发点；重捕后回 NORMAL，12.2 s 前距离 ≤0.5 m。
+    己方断流进 L3，不发点；重捕后回 NORMAL，距离继续缩小。生产参数下
+    12.2 s 内追不上 2 m/s 目标，命中能力见 ``test_capability_baseline.py``。
     """
     buffer = TargetBuffer()
-    runtime = DroneRuntime.create(BASELINE_PARAMS)
+    runtime = DroneRuntime.create(PRODUCTION_PARAMS)
     own = (0.0, 0.0, 10.0)
     records = {}
 
     scenario_chart.configure(
         headline="多帧追逃：先追 5 s，目标丢失 1.5 s，己方断流 0.5 s，"
-                 "重捕后 12.2 s 命中",
-        subtitle="参数：固定基线 v_max=4.50 m/s、max_step=0.74 m/帧；"
+                 "重捕后继续接近",
+        subtitle="参数：生产基线 v_max=4.50 m/s、TRACK 步长 0.14 m/帧；"
                  "target_timeout=0.5 s、t_extrap_max=1.0 s；20 Hz。",
     )
     scenario_chart.note(
-        "参数：固定基线 v_max=4.50、max_step=0.74、max_pred_age=0.5、"
-        "t_extrap_max=1.0；action=TRACK。\n"
+        "参数：生产基线 v_max=4.50、分档步长 0.14/0.38/0.62、"
+        "max_pred_age=0.45、t_extrap_max=1.0；action=TRACK。\n"
         "拐点 A：105.00 target_missing；105.05 L1；"
         "106.00 hold_fixed_anchor（L2 锚定进 L2 时位置）；"
         "106.50 目标回来；106.70 恢复 NORMAL。\n"
@@ -122,7 +116,7 @@ def test_multiframe_chase_loss_dropout_reacquire(measured, scenario_chart):
         own_arg = None if ego_lost else own
         ego_stamp = None if ego_lost else now
         result = plan_drone(
-            runtime, "TRACK", own_arg, target, ego_stamp, now, BASELINE_PARAMS
+            runtime, "TRACK", own_arg, target, ego_stamp, now, PRODUCTION_PARAMS
         )
         distance = _distance(own, target_truth)
         records[round(t, 2)] = (result, own, target_truth, distance)
@@ -133,10 +127,10 @@ def test_multiframe_chase_loss_dropout_reacquire(measured, scenario_chart):
         )
 
         if result.point is not None and not ego_lost:
-            own = _step_toward(own, result.point, BASELINE_PARAMS.v_max * DT)
+            own = _step_toward(own, result.point, PRODUCTION_PARAMS.v_max * DT)
 
-    # 前 5 s：追近，但还没命中。
-    assert records[5.0][3] < 15.0
+    # 前 5 s：追近，但还没命中。生产步长下闭合速度约 0.8 m/s。
+    assert records[5.0][3] < records[0.0][3] - 2.0
     assert records[5.0][3] > 0.5
     assert records[5.0][0].level == "NORMAL"
 
@@ -178,12 +172,8 @@ def test_multiframe_chase_loss_dropout_reacquire(measured, scenario_chart):
     assert records[8.5][0].level == "HOLDING"
     assert records[8.6][0].level == "NORMAL"
 
-    # 重捕后重新追近，最终命中门限 0.5 m。
-    after_recovery = [
-        distance for t, (_, _, _, distance) in records.items() if t >= 8.5
-    ]
-    assert min(after_recovery) <= 0.5
-    assert records[12.2][3] <= 0.5
+    # 重捕后重新接近；生产参数下 12.2 s 内到不了命中门限。
+    assert records[12.2][3] < records[8.5][3] - 1.0
     assert records[12.2][0].level == "NORMAL"
 
     measured(
@@ -191,5 +181,5 @@ def test_multiframe_chase_loss_dropout_reacquire(measured, scenario_chart):
         f"保持点 {records[6.0][0].point[0]:.2f} m 不跟目标 "
         f"{records[6.0][2][0]:.2f} m；断流 0.5 s 进 L3；"
         f"重捕后 12.2 s 距离 {records[12.2][3]:.2f} m，"
-        f"最终最小距离 {min(after_recovery):.2f} m"
+        f"仍在接近（生产步 0.14 m/帧）"
     )

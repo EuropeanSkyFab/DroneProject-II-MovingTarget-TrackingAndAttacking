@@ -2,6 +2,10 @@
 
 from pathlib import Path
 
+import pytest
+
+from support.params import CAPABILITY_PARAMS, PRODUCTION_PARAMS
+
 LAUNCH = (
     Path(__file__).resolve().parents[2] / "launch" / "algorithm.launch.py"
 )
@@ -41,3 +45,22 @@ def test_launch_prediction_threshold_is_045(measured):
     assert "{'max_pred_age': 0.45}" in text
 
     measured("launch：max_pred_age=0.45 s")
+
+
+def test_production_baseline_parses_launch_values(measured):
+    """场景：测试生产基线从 launch 参数字典解析，不手写第二份。
+
+    预期：攻击速度 12.40、分档步长 0.14/0.38/0.62、max_pred_age 0.45；
+    能力基线仍是 14.80 / 0.74，只用于 ``test_capability_baseline.py``。
+    """
+    assert PRODUCTION_PARAMS.v_max_attack == pytest.approx(12.40)
+    assert PRODUCTION_PARAMS.max_step_for("TRACK") == pytest.approx(0.14)
+    assert PRODUCTION_PARAMS.max_step_for("INTERCEPT") == pytest.approx(0.38)
+    assert PRODUCTION_PARAMS.max_step_for("ATTACK") == pytest.approx(0.62)
+    assert PRODUCTION_PARAMS.max_pred_age == pytest.approx(0.45)
+    assert CAPABILITY_PARAMS.v_max_attack == pytest.approx(14.80)
+    assert CAPABILITY_PARAMS.max_step_for("TRACK") == pytest.approx(0.74)
+    measured(
+        "生产基线 12.40 / 0.14-0.38-0.62 / 0.45；"
+        "能力基线 14.80 / 0.74"
+    )

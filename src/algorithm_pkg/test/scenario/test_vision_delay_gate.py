@@ -1,11 +1,11 @@
-"""视觉延迟门禁：0.5 s 边界、0.55 s 进 L1、1.5 s 进 L2。
+"""视觉延迟门禁：0.45 s 门限、0.50/0.55 s 进 L1、1.5 s 进 L2。
 
 固定延迟保留源时间戳，等价于目标流晚 0.5 s 到达。用例按 20 Hz 跑完整
 ROS 链路，出证据图；不接 Gazebo，也不改正式节点。
 """
 
 from collections import Counter
-from math import hypot, radians
+from math import hypot
 
 import pytest
 
@@ -14,18 +14,9 @@ from algorithm_pkg.adapter_core import (
     TargetBuffer,
     plan_drone,
 )
-from algorithm_pkg.plan_params import PlanParams
 from support.vision_mock import MockVision
+from support.params import PRODUCTION_PARAMS
 
-BASELINE_PARAMS = PlanParams(
-    v_max=4.50,
-    v_max_intercept=7.60,
-    v_max_attack=14.80,
-    a_max=9.79,
-    yaw_rate_max=radians(172.4),
-    max_step=0.74,
-    max_pred_age=0.45,
-)
 
 DT = 0.05
 T_START = 100.0
@@ -56,7 +47,7 @@ def _run_case(delay: float, scenario_chart) -> list[dict]:
     """跑一段固定延迟的目标流，返回预热后的逐帧记录。"""
     mock = MockVision(delay=delay)
     buffer = TargetBuffer(history_sec=3.0)
-    runtime = DroneRuntime.create(BASELINE_PARAMS)
+    runtime = DroneRuntime.create(PRODUCTION_PARAMS)
     records: list[dict] = []
 
     scenario_chart.title(f"视觉延迟门禁：{delay:.2f} s")
@@ -78,8 +69,8 @@ def _run_case(delay: float, scenario_chart) -> list[dict]:
         "#E8E8E8",
     )
     scenario_chart.note(
-        "参数：固定基线 v_max=4.50、max_step=0.74、max_pred_age=0.5、"
-        "t_extrap_max=1.0；action=TRACK。\n"
+        "参数：生产基线 v_max=4.50、分档步长 0.14/0.38/0.62、"
+        "max_pred_age=0.45、t_extrap_max=1.0；action=TRACK。\n"
         "延迟保留源头 stamp；预热 0.4 s 后才计入统计。"
     )
 
@@ -105,7 +96,7 @@ def _run_case(delay: float, scenario_chart) -> list[dict]:
             target,
             ego_stamp=now,
             now=now,
-            params=BASELINE_PARAMS,
+            params=PRODUCTION_PARAMS,
         )
         if result.level not in transitions:
             transitions[result.level] = now - T_START
@@ -175,7 +166,7 @@ def test_vision_delay_050s_over_threshold(measured, scenario_chart):
 def test_vision_delay_055s_enters_l1(measured, scenario_chart):
     """场景：目标流固定晚 0.55 s 到达，20 Hz 跑 5 s，TRACK。
 
-    预期：超过 max_pred_age 0.5 s，连续 2 帧后进 L1 外推；不出现 L2；
+    预期：超过 max_pred_age 0.45 s，连续 2 帧后进 L1 外推；不出现 L2；
     外推点仍发布，预测误差 <=1 m。
     """
     records = _post_warmup(_run_case(0.55, scenario_chart))

@@ -1,13 +1,13 @@
 """3 条多帧场景：短遮挡、追不上尾随、ATTACK 保持。
 
-三条测试按 20 Hz 推进，统一走 ``adapter_core.plan_drone``，参数用固定基线。
+三条测试按 20 Hz 推进，统一走 ``adapter_core.plan_drone``，参数用生产基线。
 己方每帧朝发点最多走 ``v_max*dt``，只作为闭环推进；不模拟中枢 2 s 保留和
 飞控动力学。图表由 ``scenario_chart`` fixture 在用例结束后生成。
 """
 
 from collections import Counter
 from dataclasses import dataclass
-from math import hypot, radians
+from math import hypot
 from typing import Callable, Optional
 
 import pytest
@@ -19,17 +19,9 @@ from algorithm_pkg.adapter_core import (
     should_publish,
 )
 from algorithm_pkg.algorithm_core import TargetState
-from algorithm_pkg.plan_params import PlanParams
 from algorithm_pkg.plan_types import PlanResult
+from support.params import PRODUCTION_PARAMS
 
-BASELINE_PARAMS = PlanParams(
-    v_max=4.50,
-    v_max_intercept=7.60,
-    v_max_attack=14.80,
-    a_max=9.79,
-    yaw_rate_max=radians(172.4),
-    max_step=0.74,
-)
 
 DT = 0.05
 T_START = 100.0
@@ -122,7 +114,7 @@ def _simulate(
     己方断流时传 ``own=None``、``ego_stamp=None``。
     """
     buffer = TargetBuffer()
-    runtime = DroneRuntime.create(BASELINE_PARAMS)
+    runtime = DroneRuntime.create(PRODUCTION_PARAMS)
     own = OWN_START
     frames: list[Frame] = []
 
@@ -149,7 +141,7 @@ def _simulate(
             target,
             None if ego_lost else now,
             now,
-            BASELINE_PARAMS,
+            PRODUCTION_PARAMS,
         )
         frames.append(
             Frame(
@@ -165,7 +157,7 @@ def _simulate(
         )
 
         if result.point is not None and not ego_lost:
-            own = _step_toward(own, result.point, BASELINE_PARAMS.v_max * DT)
+            own = _step_toward(own, result.point, PRODUCTION_PARAMS.v_max * DT)
 
     return frames
 
@@ -203,11 +195,11 @@ def test_multiframe_track_short_occlusion(measured, scenario_chart):
     scenario_chart.configure(
         headline="短遮挡 0.6 s：TRACK 进 L1 继续外推，2.65 s 恢复确认后回 NORMAL",
         subtitle="目标 (20,0,10) 东 3 m/s，2.0 s 转北 3 m/s，2.0～2.6 s 遮挡；"
-                 "参数：固定基线 v_max=4.50 m/s、max_step=0.74 m/帧。",
+                 "参数：生产基线 v_max=4.50 m/s、分档步长 0.14/0.38/0.62 m/帧。",
     )
     scenario_chart.note(
-        "参数：固定基线 v_max=4.50、max_step=0.74、max_pred_age=0.5、"
-        "t_extrap_max=1.0；action=TRACK。\n"
+        "参数：生产基线 v_max=4.50、分档步长 0.14/0.38/0.62、"
+        "max_pred_age=0.45、t_extrap_max=1.0；action=TRACK。\n"
         "拐点：100.00 目标丢失；100.05 进 L1；102.65 进 HOLDING；"
         "102.75 回 NORMAL。"
     )
@@ -267,11 +259,11 @@ def test_multiframe_intercept_unreachable_tail(measured, scenario_chart):
     scenario_chart.configure(
         headline="追不上：INTERCEPT 持续发尾随点，目标丢失 1.5 s 进 L2 固定锚点",
         subtitle="目标 (20,0,10) 以 9 m/s 远离，v_max_intercept=7.60 m/s，"
-                 "d_tail=4.0 m；3.0～4.5 s 丢失；max_step=0.74 m/帧。",
+                 "d_tail=4.0 m；3.0～4.5 s 丢失；INTERCEPT 步长 0.38 m/帧。",
     )
     scenario_chart.note(
-        "参数：固定基线 v_max_intercept=7.60、max_step=0.74、d_tail=4.0；"
-        "目标 9.00 m/s，快于拦截档。\n"
+        "参数：生产基线 v_max_intercept=7.60、INTERCEPT 步长 0.38、"
+        "d_tail=4.0；目标 9.00 m/s，快于拦截档。\n"
         "拐点：100.00 velocity_unavailable；100.05 fallback_tail；"
         "103.00 目标丢失；103.05 进 L1；104.00 进 L2；"
         "104.60 回 NORMAL。"
@@ -344,7 +336,8 @@ def test_multiframe_attack_loss_dropout(measured, scenario_chart):
         headline="ATTACK 目标转向：遮挡 0.8 s 进 L1，己方断流 0.5 s 进 L3，"
                  "2.85 s 恢复悬停",
         subtitle="目标 (30,0,10) 北 4 m/s，2.0 s 转东 4 m/s；2.0～2.8 s 遮挡，"
-                 "2.3～2.8 s 己方断流；v_max_attack=14.80 m/s，max_step=0.74 m/帧。",
+                 "2.3～2.8 s 己方断流；v_max_attack=12.40 m/s，"
+                 "ATTACK 步长 0.62 m/帧。",
         annotations=[
             {
                 "panel": "B", "x": 31.0, "y": 4.0,
@@ -361,8 +354,8 @@ def test_multiframe_attack_loss_dropout(measured, scenario_chart):
         ],
     )
     scenario_chart.note(
-        "参数：固定基线 v_max_attack=14.80、max_step=0.74、max_pred_age=0.5；"
-        "action=ATTACK。\n"
+        "参数：生产基线 v_max_attack=12.40、ATTACK 步长 0.62、"
+        "max_pred_age=0.45；action=ATTACK。\n"
         "拐点：100.00 hold_attack_no_solution；100.05 拦截点；"
         "102.00 再保持；102.05 进 L1；102.35 进 L3；"
         "102.85 进 HOLDING；102.95 回 NORMAL。"

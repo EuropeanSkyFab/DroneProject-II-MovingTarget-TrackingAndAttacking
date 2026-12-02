@@ -402,7 +402,7 @@ src/algorithm_pkg/
 
 | 话题 | 类型 | 说明 |
 |---|---|---|
-| `/planning/target_pose` | `std_msgs/String` JSON | 字段 `drone_id`、`stamp`、`x`、`y`、`z`、`action` |
+| `/planning/target_pose` | `std_msgs/String` JSON | 字段 `drone_id`、`stamp`、`x`、`y`、`z`、`action`；有来源时附 `source_stamp` |
 
 约束：
 
