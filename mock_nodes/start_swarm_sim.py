@@ -374,7 +374,7 @@ class SwarmRunner:
     def _launch_standalone(self):
         """确定性模式：一个 Gazebo + 三个模型建在同一世界 + 三架 PX4 只做桥接。
 
-        初始坐标与原生模式保持一致：x=0，y = pose_step*i（默认 0/2/4），z = init_pose_z（默认 0.5）。
+        初始坐标与原生模式保持一致：x=0，y = pose_step*i（默认 0/3/6，与停机坪 H1/H2/H3 对齐），z = init_pose_z（默认 0.5）。
         """
         c = self.cfg
         if not self._start_gz():
@@ -681,7 +681,8 @@ def main():
     ap.add_argument("--agent-port", type=int, default=8888)
     ap.add_argument("--no-agent", action="store_true")
     ap.add_argument("--no-ns", action="store_true")
-    ap.add_argument("--pose-step", type=float, default=2.0)
+    ap.add_argument("--pose-step", type=float, default=3.0,
+                    help="相邻无人机出生点间距（米）；须与桥接 offset_y 及世界停机坪一致")
     ap.add_argument("--params-file",
                     default="~/ros2_ws/src/flight_ctrl_pkg/scripts/px4-rc.params",
                     help="PX4 参数文件，会被转成 PX4_PARAM_* 环境变量注入（默认 flight_ctrl_pkg 里的那份）")

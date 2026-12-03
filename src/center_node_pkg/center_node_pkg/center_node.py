@@ -182,11 +182,16 @@ class CenterNode(Node):
         
         # 追踪模式安全距离：己方与目标水平距离小于此值，绕圈跟随
         self.TRACK_SAFE_DIST = 5.0   # 单位：米，按实测调
+        # 重捕获队形边长：必须大于避碰撤销阈值 12 m，留 2 m 余量。
+        # 这样三机在正常队形下永远不会触发避碰，队形与避障解耦。
+        self.RECAPTURE_SPACING = 14.0
         
         # ===== 防撞距离参数 =====
         self.COLLISION_WARN_DIST = 10.0     # 预警开始侧滑的距离：小于它开始避让
         self.COLLISION_CANCEL_DIST = 12.0   # 拉开到该距离以上才撤销避让（滞回，防边界抖动）
         self.COLLISION_DANGER_DIST = 6.0    # 危险紧急排斥的距离
+        # 低权限机遇到对方平飞时的单次战术拉升高度（多邻居可叠加）。
+        self.COLLISION_CLIMB_STEP = 1.0
         self._avoid_active = {}             # {(me, other): 当前是否处于避让状态}
         
         # 延迟阈值（秒），用于检测数据的时效与可信度（按需修改）
@@ -320,6 +325,48 @@ class CenterNode(Node):
             self._avoid_active[key] = False
         return self._avoid_active.get(key, False)
 
+    # 重捕获队形分配算法
+    def _recapture_formation_target(self, drone_id, my_state, plan_point):
+        """重捕获阶段的阵位分配。
+        与避障算法共用同一套优先级：``swarm_config`` 索引越小权限越高。
+          - 索引 0（最高权限）：直接飞规划点，作为队形顶点
+          - 其余机：落在顶点后方的等边三角两翼，边长 RECAPTURE_SPACING
+        追击方向 u 取「最高权限机当前位置 → 规划点」；领机状态缺失或距离
+        过近（< 1 m）时退回本机位置，再退回 +x，保证方向始终有定义。
+        """
+        if plan_point is None:
+            return None
+        if len(self.swarm_config) < 2:
+            return plan_point
+
+        idx = self.swarm_config.index(drone_id) if drone_id in self.swarm_config else 0
+        if idx == 0:
+            return plan_point
+
+        px = plan_point.pose.position.x
+        py = plan_point.pose.position.y
+
+        leader_state = self.drone_states.get(self.swarm_config[0])
+        ref = leader_state if leader_state is not None else my_state
+        ux, uy = 1.0, 0.0
+        if ref is not None:
+            dx = px - ref.pose.pose.position.x
+            dy = py - ref.pose.pose.position.y
+            norm = math.hypot(dx, dy)
+            if norm > 1.0:
+                ux, uy = dx / norm, dy / norm
+
+        nx, ny = -uy, ux       # 右法向
+
+        # 后翼方向 = 相对追击方向 150°：后 0.866、侧 ±0.5，边长即 RECAPTURE_SPACING
+        back = 0.8660254037844387 * self.RECAPTURE_SPACING
+        lateral = 0.5 * self.RECAPTURE_SPACING * (1.0 if idx % 2 == 1 else -1.0)
+
+        target = copy.deepcopy(plan_point)
+        target.pose.position.x = px - back * ux + lateral * nx
+        target.pose.position.y = py - back * uy + lateral * ny
+        return target
+
     # 基于速度预测与动态优先级的切向势场法（3D战术版）
     def apply_collision_avoidance(self, drone_id, my_state, target, my_mode):
         my_index = self.swarm_config.index(drone_id)
@@ -368,8 +415,8 @@ class CenterNode(Node):
 
                         # 如果对方在平飞（垂直速度很小）
                         if abs(other_vz) < 0.5:
-                            # 战术拉升：直接往上拉高 3 米（多邻居可叠加）
-                            target.pose.position.z += 3.0
+                            # 战术拉升：单次拉高 COLLISION_CLIMB_STEP（多邻居可叠加）
+                            target.pose.position.z += self.COLLISION_CLIMB_STEP
                             # 限高：必须跟随 MAX_ALT，不能写死 25。
                             target.pose.position.z = min(target.pose.position.z, self.MAX_ALT)
                             self.get_logger().warn(f"{drone_id} 对方平飞，战术拉升躲避！", throttle_duration_sec=1.0)
@@ -812,7 +859,11 @@ class CenterNode(Node):
                 # 视觉可信度与切入切出由 vision_callback / _expire_stale_vision 维护，
                 # 这里只读结果。
                 using_vision = self.vision_tracking
-                target = self.latest_vision_target if using_vision else my_plan
+                if using_vision:
+                    target = self.latest_vision_target
+                else:
+                    # 重捕获：按阵位分配（领机直飞规划点，其余保持 14 m 间距）
+                    target = self._recapture_formation_target(drone_id, my_state, my_plan)
                 
                 if target is not None and my_state is not None:
                     # 必须深拷贝，防止污染全局/字典变量
@@ -843,7 +894,7 @@ class CenterNode(Node):
                         self.get_logger().info(f"{drone_id} 正在环绕目标", throttle_duration_sec=2.0)
                     elif not using_vision:
                         self.get_logger().info(
-                            f"{drone_id} 视觉丢失，按规划点重捕获（直飞，不环绕）",
+                            f"{drone_id} 视觉丢失，按重捕获阵位追击（直飞，不环绕）",
                             throttle_duration_sec=2.0)
 
                     # 然后再应用友军防撞（防止环绕的时候撞到队友）
