@@ -139,7 +139,7 @@ def _plot_scenario(
 ) -> None:
     mode_time = _first_time(plan, "INTERCEPT") or _first_time(plan, "ATTACK") or 0.0
     attack_time = _first_time(plan, "ATTACK")
-    v_max = 14.8 if scenario.mode == "ATTACK" else 7.6
+    v_max = 12.4 if scenario.mode == "ATTACK" else 7.6
 
     mask = gate_mask(scenario, state, v_max=v_max)
     # ! 判定只对 INTERCEPT 生效；切了 ATTACK 之后的帧不再算触发。
@@ -322,7 +322,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         mode_time = _first_time(plan, "INTERCEPT") or _first_time(plan, "ATTACK") or 0.0
         metrics = evaluate(
             scenario, state, plan, start_t=mode_time,
-            v_max=14.8 if scenario.mode == "ATTACK" else 7.6,
+            v_max=12.4 if scenario.mode == "ATTACK" else 7.6,
         )
         passed, _ = verdict(scenario, metrics)
         out_path = os.path.join(args.out, f"p6_scenario_{scenario.id}.png")

@@ -682,3 +682,57 @@ def test_previous_result_is_used_for_goal_jump_limit(measured):
     measured(
         f"first={fmt_vec(first.point)}, second={fmt_vec(second.point)}"
     )
+
+
+def test_track_recapture_extrapolates_in_l2_until_timeout(measured):
+    """场景：TRACK 启用重捕获（5 s），目标以 2 m/s 沿 +x 运动后丢失 6 s。
+
+    操作：前 5 帧正常，随后 target=None 持续 6 s。
+    输入：t_extrap_max=1.0，track_lead_sec=0.5，track_recapture_sec=5.0。
+    预期：1.0～5.0 s 内处于 HOLDING 但仍按最后速度外推（reason=track_recapture_point）；
+          超过 5.0 s 后退回保持点（hold_last_valid）；INTERCEPT 同条件在 1.0 s 就保持。
+    """
+    params = PlanParams(
+        max_pred_age=0.45,
+        t_extrap_max=1.0,
+        track_lead_sec=0.5,
+        track_recapture_sec=5.0,
+    )
+    fsm = DegradeFSM(params)
+    prev = None
+    for index in range(5):
+        now = index * 0.05
+        prev = tick(
+            fsm,
+            params,
+            now,
+            action="TRACK",
+            target=make_target(now, position=(10.0 + 2.0 * now, 0.0, 10.0), velocity=(2.0, 0.0, 0.0)),
+            prev_result=prev,
+        )
+    last_stamp = 0.20
+
+    recap_result = None
+    timeout_result = None
+    for index in range(1, 130):
+        now = last_stamp + index * 0.05
+        prev = tick(fsm, params, now, action="TRACK", target=None, prev_result=prev)
+        if abs((now - last_stamp) - 2.5) < 1e-6:
+            recap_result = prev
+        if abs((now - last_stamp) - 5.5) < 1e-6:
+            timeout_result = prev
+
+    assert recap_result is not None
+    assert recap_result.level == DegradeLevel.HOLDING.value
+    assert recap_result.reason == "track_recapture_point"
+    # 0.20 s 在 10.4 m，以 2 m/s 丢失 2.5 s 到 15.4 m，再加 0.5 s 前向引导 = 16.4 m。
+    assert recap_result.point == pytest.approx((16.4, 0.0, 10.0))
+
+    assert timeout_result is not None
+    assert timeout_result.level == DegradeLevel.HOLDING.value
+    assert timeout_result.reason == "hold_last_valid"
+
+    measured(
+        f"2.5s 重捕获点={fmt_vec(recap_result.point)} ({recap_result.reason}); "
+        f"5.5s 超时={timeout_result.reason}"
+    )

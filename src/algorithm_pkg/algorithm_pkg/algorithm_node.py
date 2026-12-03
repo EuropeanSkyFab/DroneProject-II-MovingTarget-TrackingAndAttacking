@@ -11,7 +11,7 @@
 发布：
 
 - ``/planning/target_pose``（``std_msgs/String`` JSON）：``drone_id``、``stamp``、
-  ``x``、``y``、``z``、``action``；``stamp`` 是该帧规划所用数据（目标采样或己方状态）的源头时刻，没有来源时回落发布时刻。
+  ``x``、``y``、``z``、``action``（以及有来源时附 ``source_stamp``）；``stamp`` 是严格单调递增的发布时刻，``source_stamp`` 是该帧规划所用数据（目标采样或己方状态）的源头时刻。
 
 ROS 参数（launch 里的默认值）：
 
@@ -39,6 +39,11 @@ ROS 参数（launch 里的默认值）：
 ``max_alt``                           50.0       最高高度，m
 ``max_xy``                            1000.0     水平边界，m
 ``max_step``                          0.30       单帧最大跳变兜底，m；launch 用动作专用值
+``max_step_track``                    0.225      TRACK 单帧最大跳变，m；与桥接 4.5 m/s 对齐
+``max_step_intercept``                0.38       INTERCEPT 单帧最大跳变，m
+``max_step_attack``                   0.62       ATTACK 单帧最大跳变，m
+``track_lead_sec``                    0.5        TRACK 可见期前向引导时间，s
+``track_recapture_sec``               5.0        TRACK 丢失重捕获外推上限，s
 ``target_timeout``                    0.5        视觉/外部源切换阈值，s
 ``vision_use_covariance``             true       是否订阅带协方差的视觉话题
 ``vision_cov_topic``                  cov 话题   带协方差视觉话题名
@@ -163,8 +168,9 @@ class AlgorithmNode(Node):
         max_step = max_step_value if max_step_value > 0.0 else None
 
         # 按动作分档的单帧位移上限；0 仍表示不限幅。
+        # TRACK 与桥接常规档 4.5 m/s（0.225 × 20 Hz）对齐。
         step_track = float(
-            self.declare_parameter("max_step_track", 0.14).value
+            self.declare_parameter("max_step_track", 0.225).value
         )
         step_intercept = float(
             self.declare_parameter("max_step_intercept", 0.38).value
@@ -176,7 +182,8 @@ class AlgorithmNode(Node):
         max_step_intercept = step_intercept if step_intercept > 0.0 else None
         max_step_attack = step_attack if step_attack > 0.0 else None
 
-        # ! launch 会覆盖成学长理论值；这里只是节点兜底，理论值不是本机实测。
+        # ! launch 会覆盖成当前实测口径（4.50/7.60/12.40、9.79、172.4°/s）；
+        # ! 这里沿用 PlanParams 宪章兜底值，避免未加载 launch 时隐式改变纯函数默认值。
         self._params = PlanParams(
             v_max=float(self.declare_parameter("v_max", 6.0).value),
             v_max_intercept=float(
@@ -234,6 +241,12 @@ class AlgorithmNode(Node):
             ),
             target_min_alt=float(
                 self.declare_parameter("target_min_alt", 0.0).value
+            ),
+            track_lead_sec=float(
+                self.declare_parameter("track_lead_sec", 0.5).value
+            ),
+            track_recapture_sec=float(
+                self.declare_parameter("track_recapture_sec", 5.0).value
             ),
         )
 
@@ -524,7 +537,7 @@ class AlgorithmNode(Node):
             self._publish_plan(drone_id, now, result)
 
     def _publish_plan(self, drone_id: str, now: float, result) -> None:
-        """发布接口 C；``stamp`` 用该帧规划所用数据的源头时刻。"""
+        """发布接口 C；``stamp`` 用发布时刻，``source_stamp`` 用数据源头时刻。"""
         data = payload(drone_id, now, result)
         self._plan_pubs[drone_id].publish(
             String(data=json.dumps(data, ensure_ascii=False))

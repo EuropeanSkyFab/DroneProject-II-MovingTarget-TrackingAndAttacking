@@ -4,7 +4,7 @@
 ``test/unit/test_no_plan_hold.py``。
 """
 
-from math import hypot, isnan, radians
+from math import hypot, isnan
 
 import pytest
 
@@ -14,16 +14,8 @@ from algorithm_pkg.adapter_core import (
     should_publish,
 )
 from algorithm_pkg.algorithm_core import TargetState
-from algorithm_pkg.plan_params import PlanParams
+from support.params import PRODUCTION_PARAMS
 
-BASELINE_PARAMS = PlanParams(
-    v_max=4.50,
-    v_max_intercept=7.60,
-    v_max_attack=14.80,
-    a_max=9.79,
-    yaw_rate_max=radians(172.4),
-    max_step=0.74,
-)
 
 DT = 0.05
 T_START = 100.0
@@ -55,7 +47,7 @@ def test_l3_target_invalid_holds_current_ego(measured, scenario_chart):
     发己方当前位置，reason=hold_no_plan_invalid；3.0 s 目标恢复后回
     HOLDING，3.2 s 前回 NORMAL；兜底期间不发上一帧目标点。
     """
-    runtime = DroneRuntime.create(BASELINE_PARAMS)
+    runtime = DroneRuntime.create(PRODUCTION_PARAMS)
     records = {}
 
     scenario_chart.configure(
@@ -70,7 +62,7 @@ def test_l3_target_invalid_holds_current_ego(measured, scenario_chart):
         "#F2D7C8",
     )
     scenario_chart.note(
-        "参数：固定基线 v_max=4.50、max_step=0.74；action=TRACK；"
+        "参数：生产基线 v_max=4.50、分档步长 0.225/0.38/0.62；action=TRACK；"
         "己方固定 (0,0,5)。\n"
         "2.00 s 目标速度 NaN，第 1 帧仍 NORMAL；2.05 s 进 L3，"
         "适配层发己方当前位置；3.00 s 目标恢复，先 HOLDING 再 NORMAL。"
@@ -97,7 +89,7 @@ def test_l3_target_invalid_holds_current_ego(measured, scenario_chart):
             target,
             ego_stamp=now,
             now=now,
-            params=BASELINE_PARAMS,
+            params=PRODUCTION_PARAMS,
         )
         records[round(t, 2)] = (result, truth)
 

@@ -15,7 +15,7 @@ PARAMS = PlanParams(
     a_max=9.79,
     yaw_rate_max=172.4 * 3.141592653589793 / 180.0,
     max_step=0.30,
-    max_step_track=0.14,
+    max_step_track=0.225,
     max_step_intercept=0.38,
     max_step_attack=0.62,
 )
@@ -39,7 +39,7 @@ def _jump(a, b) -> float:
 
 @pytest.mark.parametrize(
     "action,limit",
-    (("TRACK", 0.14), ("INTERCEPT", 0.38), ("ATTACK", 0.62)),
+    (("TRACK", 0.225), ("INTERCEPT", 0.38), ("ATTACK", 0.62)),
 )
 def test_action_plan_jump_respects_step(action, limit, measured):
     """场景：目标在 40 m 外，连续两帧规划同一动作。

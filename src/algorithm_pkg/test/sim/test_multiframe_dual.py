@@ -7,7 +7,7 @@
 三机联调由中枢负责，本用例只做两机。
 """
 
-from math import hypot, radians
+from math import hypot
 
 import pytest
 
@@ -17,16 +17,8 @@ from algorithm_pkg.adapter_core import (
     plan_drone,
     should_publish,
 )
-from algorithm_pkg.plan_params import PlanParams
+from support.params import PRODUCTION_PARAMS
 
-BASELINE_PARAMS = PlanParams(
-    v_max=4.50,
-    v_max_intercept=7.60,
-    v_max_attack=14.80,
-    a_max=9.79,
-    yaw_rate_max=radians(172.4),
-    max_step=0.74,
-)
 
 DT = 0.05
 T_START = 100.0
@@ -60,8 +52,8 @@ def test_multiframe_dual_primary_attack_secondary_hold(measured, dual_chart):
     两机初始到目标距离相同，但只让主攻进入目标区。
     """
     buffer = TargetBuffer()
-    primary_runtime = DroneRuntime.create(BASELINE_PARAMS)
-    secondary_runtime = DroneRuntime.create(BASELINE_PARAMS)
+    primary_runtime = DroneRuntime.create(PRODUCTION_PARAMS)
+    secondary_runtime = DroneRuntime.create(PRODUCTION_PARAMS)
     primary = PRIMARY_START
     secondary = SECONDARY_START
     primary_min = _distance(primary, TARGET)
@@ -90,11 +82,11 @@ def test_multiframe_dual_primary_attack_secondary_hold(measured, dual_chart):
 
         primary_result = plan_drone(
             primary_runtime, "ATTACK", primary, target, now, now,
-            BASELINE_PARAMS,
+            PRODUCTION_PARAMS,
         )
         secondary_result = plan_drone(
             secondary_runtime, "HOVER", secondary, target, now, now,
-            BASELINE_PARAMS,
+            PRODUCTION_PARAMS,
         )
         assert should_publish(primary_result)
         assert should_publish(secondary_result)
@@ -119,11 +111,11 @@ def test_multiframe_dual_primary_attack_secondary_hold(measured, dual_chart):
         secondary_end = secondary
         if primary_point is not None:
             primary = _step_toward(
-                primary, primary_point, BASELINE_PARAMS.v_max_attack * DT
+                primary, primary_point, PRODUCTION_PARAMS.v_max_attack * DT
             )
         if secondary_point is not None:
             secondary = _step_toward(
-                secondary, secondary_point, BASELINE_PARAMS.v_max * DT
+                secondary, secondary_point, PRODUCTION_PARAMS.v_max * DT
             )
 
     primary_dist = _distance(primary_end, TARGET)

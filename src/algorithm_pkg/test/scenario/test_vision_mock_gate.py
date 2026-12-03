@@ -5,24 +5,16 @@
 """
 
 from collections import Counter
-from math import hypot, radians
+from math import hypot
 
 from algorithm_pkg.adapter_core import (
     DroneRuntime,
     TargetBuffer,
     plan_drone,
 )
-from algorithm_pkg.plan_params import PlanParams
 from support.vision_mock import MockVision
+from support.params import PRODUCTION_PARAMS
 
-BASELINE_PARAMS = PlanParams(
-    v_max=4.50,
-    v_max_intercept=7.60,
-    v_max_attack=14.80,
-    a_max=9.79,
-    yaw_rate_max=radians(172.4),
-    max_step=0.74,
-)
 
 DT = 0.05
 T_START = 100.0
@@ -64,7 +56,7 @@ def test_vision_mock_noise_dropout_gate(measured, scenario_chart):
         dropout=((T_START + DROP_START, T_START + DROP_END),),
     )
     buffer = TargetBuffer(history_sec=3.0)
-    runtime = DroneRuntime.create(BASELINE_PARAMS)
+    runtime = DroneRuntime.create(PRODUCTION_PARAMS)
     records = []
 
     scenario_chart.title("真实视觉 mock：延迟 0.3 s、噪声 0.1 m、丢帧 0.4 s")
@@ -81,8 +73,8 @@ def test_vision_mock_noise_dropout_gate(measured, scenario_chart):
         "#D9D9D9",
     )
     scenario_chart.note(
-        "参数：固定基线 v_max=4.50、max_step=0.74、max_pred_age=0.5、"
-        "t_extrap_max=1.0；action=TRACK。\n"
+        "参数：生产基线 v_max=4.50、分档步长 0.225/0.38/0.62、"
+        "max_pred_age=0.45、t_extrap_max=1.0；action=TRACK。\n"
         "mock：延迟 0.3 s + 高斯噪声 σ=0.1 m + 丢帧 0.4 s；"
         "真实视觉未交付，这是假设输入。"
     )
@@ -113,7 +105,7 @@ def test_vision_mock_noise_dropout_gate(measured, scenario_chart):
             target,
             ego_stamp=now,
             now=now,
-            params=BASELINE_PARAMS,
+            params=PRODUCTION_PARAMS,
         )
         records.append(
             {

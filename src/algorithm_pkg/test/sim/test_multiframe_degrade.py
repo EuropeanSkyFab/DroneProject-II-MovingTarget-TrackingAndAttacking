@@ -5,7 +5,7 @@
 fixture 在用例结束后生成。
 """
 
-from math import hypot, radians
+from math import hypot
 
 import pytest
 
@@ -15,16 +15,8 @@ from algorithm_pkg.adapter_core import (
     plan_drone,
     should_publish,
 )
-from algorithm_pkg.plan_params import PlanParams
+from support.params import PRODUCTION_PARAMS
 
-BASELINE_PARAMS = PlanParams(
-    v_max=4.50,
-    v_max_intercept=7.60,
-    v_max_attack=14.80,
-    a_max=9.79,
-    yaw_rate_max=radians(172.4),
-    max_step=0.74,
-)
 
 DT = 0.05
 T_START = 100.0
@@ -60,31 +52,32 @@ def test_multiframe_chase_loss_dropout_reacquire(measured, scenario_chart):
     """场景：先追 5 s，目标消失 1.5 s，己方断流 0.5 s，重捕后追上。
 
     设定：目标从 (25,0,10) 以 2 m/s 沿 +x 飞；己方从 (0,0,10) 出发，
-    速度上限 4.5 m/s，每帧最多 0.74 m。5.0～6.5 s 目标流消失；
+    TRACK 步长 0.225 m/帧（20 Hz 下点流约 4.5 m/s，对 2 m/s 目标的闭合
+    速度约 2.5 m/s）。5.0～6.5 s 目标流消失（仍在重捕获窗口 5.0 s 内）；
     8.0～8.5 s 己方状态消失。目标流消失、己方断流分别用阶段底色 A/B 标出。
 
-    预期：前 5 s 距离持续缩小；丢失后进 L1→L2，保持点不再跟着目标；
-    己方断流进 L3，不发点；重捕后回 NORMAL，12.2 s 前距离 ≤0.5 m。
+    预期：前 5 s 距离持续缩小；丢失 1.5 s 先 L1 再进 L2，L2 期间仍输出
+    重捕获外推引导点（track_recapture_point）继续拉近距离；己方断流进 L3，
+    不发点；重捕后回 NORMAL 并追上进入 0.5 m 命中门限（随后领飞在前方 1.0 m 处）。
     """
     buffer = TargetBuffer()
-    runtime = DroneRuntime.create(BASELINE_PARAMS)
+    runtime = DroneRuntime.create(PRODUCTION_PARAMS)
     own = (0.0, 0.0, 10.0)
     records = {}
 
     scenario_chart.configure(
-        headline="多帧追逃：先追 5 s，目标丢失 1.5 s，己方断流 0.5 s，"
-                 "重捕后 12.2 s 命中",
-        subtitle="参数：固定基线 v_max=4.50 m/s、max_step=0.74 m/帧；"
-                 "target_timeout=0.5 s、t_extrap_max=1.0 s；20 Hz。",
+        headline="多帧追逃：先追 5 s，目标丢失 1.5 s 持续重捕获，己方断流 0.5 s 后追上",
+        subtitle="参数：生产基线 v_max=4.50 m/s、TRACK 步长 0.225 m/帧；"
+                 "target_timeout=0.5 s、t_extrap_max=1.0 s、重捕获 5.0 s；20 Hz。",
     )
     scenario_chart.note(
-        "参数：固定基线 v_max=4.50、max_step=0.74、max_pred_age=0.5、"
-        "t_extrap_max=1.0；action=TRACK。\n"
+        "参数：生产基线 v_max=4.50、分档步长 0.225/0.38/0.62、"
+        "max_pred_age=0.45、t_extrap_max=1.0、track_recapture=5.0；action=TRACK。\n"
         "拐点 A：105.00 target_missing；105.05 L1；"
-        "106.00 hold_fixed_anchor（L2 锚定进 L2 时位置）；"
+        "106.00 track_recapture_point（L2 窗口内继续外推）；"
         "106.50 目标回来；106.70 恢复 NORMAL。\n"
         "拐点 B：108.00 own_invalid；108.05 no_plan_ego_lost（L3 不发点）；"
-        "108.50 恢复 HOLDING；108.60 NORMAL；112.00 重捕。"
+        "108.50 恢复 HOLDING；108.60 NORMAL；重捕后追至 0.5 m 内。"
     )
     scenario_chart.band(T_START + LOSS_START, T_START + LOSS_END,
                         "A 目标流消失", "#F2D7C8")
@@ -92,7 +85,7 @@ def test_multiframe_chase_loss_dropout_reacquire(measured, scenario_chart):
                         "B 己方断流", "#D9D9D9")
     for event_t, label in (
         (T_START + 5.0, "目标丢失"),
-        (T_START + 6.0, "进 L2"),
+        (T_START + 6.0, "进 L2 重捕获"),
         (T_START + 6.5, "目标回来"),
         (T_START + 8.05, "进 L3"),
         (T_START + 8.5, "己方恢复"),
@@ -122,7 +115,7 @@ def test_multiframe_chase_loss_dropout_reacquire(measured, scenario_chart):
         own_arg = None if ego_lost else own
         ego_stamp = None if ego_lost else now
         result = plan_drone(
-            runtime, "TRACK", own_arg, target, ego_stamp, now, BASELINE_PARAMS
+            runtime, "TRACK", own_arg, target, ego_stamp, now, PRODUCTION_PARAMS
         )
         distance = _distance(own, target_truth)
         records[round(t, 2)] = (result, own, target_truth, distance)
@@ -133,10 +126,10 @@ def test_multiframe_chase_loss_dropout_reacquire(measured, scenario_chart):
         )
 
         if result.point is not None and not ego_lost:
-            own = _step_toward(own, result.point, BASELINE_PARAMS.v_max * DT)
+            own = _step_toward(own, result.point, PRODUCTION_PARAMS.v_max * DT)
 
-    # 前 5 s：追近，但还没命中。
-    assert records[5.0][3] < 15.0
+    # 前 5 s：以 4.5 m/s 追 2 m/s 目标，距离缩小约 12 m。
+    assert records[5.0][3] < records[0.0][3] - 10.0
     assert records[5.0][3] > 0.5
     assert records[5.0][0].level == "NORMAL"
 
@@ -151,12 +144,13 @@ def test_multiframe_chase_loss_dropout_reacquire(measured, scenario_chart):
     assert extrapolating.level == "EXTRAPOLATING"
     assert should_publish(extrapolating)
 
-    # 6.0 s：丢失超过 1.0 s，进 L2；保持点不再跟目标。
+    # 6.0 s：丢失达到 1.0 s，进 L2；TRACK 在重捕获窗口内继续朝外推点前进，距离继续缩小。
     holding = records[6.0][0]
     assert holding.level == "HOLDING"
-    assert holding.reason == "hold_fixed_anchor"
+    assert holding.reason == "track_recapture_point"
     assert holding.point is not None
-    assert holding.point[0] < records[6.0][2][0] - 1.0
+    assert holding.point[0] > records[5.0][1][0]
+    assert records[6.5][3] < records[6.0][3]
 
     # 6.5 s：目标回来，但还在 HOLDING 确认；6.7 s 已回到 NORMAL。
     assert records[6.5][0].level == "HOLDING"
@@ -178,18 +172,17 @@ def test_multiframe_chase_loss_dropout_reacquire(measured, scenario_chart):
     assert records[8.5][0].level == "HOLDING"
     assert records[8.6][0].level == "NORMAL"
 
-    # 重捕后重新追近，最终命中门限 0.5 m。
-    after_recovery = [
-        distance for t, (_, _, _, distance) in records.items() if t >= 8.5
-    ]
-    assert min(after_recovery) <= 0.5
-    assert records[12.2][3] <= 0.5
+    # 重捕后在 8.6~12.2 s 之间追上目标（最小距离进入 0.5 m），12.2 s 稳定领飞在前方约 1 m。
+    min_post_reacquire = min(
+        entry[3] for t_key, entry in records.items() if t_key >= 8.6
+    )
+    assert min_post_reacquire <= 0.5
+    assert records[12.2][3] < records[8.5][3] - 1.0
     assert records[12.2][0].level == "NORMAL"
 
     measured(
-        f"5 s 追到 {records[5.0][3]:.2f} m；目标丢失 1.5 s 进 L2，"
-        f"保持点 {records[6.0][0].point[0]:.2f} m 不跟目标 "
-        f"{records[6.0][2][0]:.2f} m；断流 0.5 s 进 L3；"
-        f"重捕后 12.2 s 距离 {records[12.2][3]:.2f} m，"
-        f"最终最小距离 {min(after_recovery):.2f} m"
+        f"5 s 追到 {records[5.0][3]:.2f} m；丢失期 L2 继续重捕获到 "
+        f"{records[6.5][3]:.2f} m；断流 0.5 s 进 L3；"
+        f"重捕后最近 {min_post_reacquire:.2f} m（末帧领飞 {records[12.2][3]:.2f} m，"
+        f"生产步 0.225 m/帧）"
     )

@@ -207,8 +207,8 @@ def test_payload_falls_back_to_now_without_source(measured):
 def test_plan_carries_target_source_stamp(measured):
     """场景：目标源头 stamp=100.0，规划在 now=100.05 发布。
 
-    预期：结果的 source_stamp 和接口 C 的 stamp 都是 100.0，
-    不是发布时刻 100.05。规范第 5 节要求“源头时间戳”。
+    预期：接口 C 的 stamp 是发布时刻 100.05，source_stamp 是源头时刻
+    100.0。中枢按前者判断新鲜度，后者只用于溯源。
     """
     params = _params()
     runtime = DroneRuntime.create(params)
@@ -220,13 +220,15 @@ def test_plan_carries_target_source_stamp(measured):
     measured(f"source_stamp={result.source_stamp}")
     assert result.source_stamp == pytest.approx(100.0)
     data = payload("drone_1", 100.05, result)
-    assert data["stamp"] == pytest.approx(100.0)
+    assert data["stamp"] == pytest.approx(100.05)
+    assert data["source_stamp"] == pytest.approx(100.0)
 
 
 def test_hover_uses_ego_source_stamp(measured):
     """场景：HOVER 不发目标点，发己方当前位置。
 
-    预期：source_stamp 取己方状态的源头时刻，不是发布时刻。
+    预期：接口 C 的 stamp 用发布时刻 100.0，source_stamp 取己方状态的
+    源头时刻 99.0。
     """
     params = _params()
     runtime = DroneRuntime.create(params)
@@ -236,7 +238,9 @@ def test_hover_uses_ego_source_stamp(measured):
     assert should_publish(result)
     measured(f"source_stamp={result.source_stamp}")
     assert result.source_stamp == pytest.approx(99.0)
-    assert payload("drone_1", 100.0, result)["stamp"] == pytest.approx(99.0)
+    data = payload("drone_1", 100.0, result)
+    assert data["stamp"] == pytest.approx(100.0)
+    assert data["source_stamp"] == pytest.approx(99.0)
 
 
 def test_payload_rejects_missing_point(measured):
@@ -362,3 +366,67 @@ def test_level_transition_reports_only_on_change(measured):
     assert changed is not None and "NORMAL->HOLDING" in changed
     assert "hold_last_valid" in changed
     assert unchanged is None
+
+
+def test_track_recapture_carries_target_source_stamp_and_defers_anchor(measured):
+    """场景：TRACK 丢失 1.5～5.5 s，己方持续朝重捕获点前进。
+
+    预期：1.5～5.0 s 输出 track_recapture_point，source_stamp 保持最后目标采样时刻，
+          不捕获 l2_anchor；超过 5.0 s 超时才以当前最新己方位置固定锚点，不往回飞。
+    """
+    params = PlanParams(
+        max_step=0.30,
+        max_step_track=0.225,
+        max_pred_age=0.45,
+        t_extrap_max=1.0,
+        track_lead_sec=0.5,
+        track_recapture_sec=5.0,
+    )
+    runtime = DroneRuntime.create(params)
+    own = (0.0, 0.0, 10.0)
+    for index in range(5):
+        now = 100.0 + 0.05 * index
+        plan_drone(
+            runtime,
+            "TRACK",
+            own,
+            _target(now, position=(20.0 + 2.0 * (now - 100.0), 0.0, 10.0), velocity=(2.0, 0.0, 0.0)),
+            now,
+            now,
+            params,
+        )
+    last_target_stamp = 100.20
+
+    # 丢失 2.5 s（102.70 s）：已过 t_extrap_max=1.0 s，但在 track_recapture_sec=5.0 s 内。
+    recap = None
+    for index in range(1, 51):
+        now = last_target_stamp + 0.05 * index
+        own = (own[0] + 0.2, 0.0, 10.0)
+        recap = plan_drone(runtime, "TRACK", own, None, now, now, params)
+
+    assert recap is not None
+    assert recap.level == "HOLDING"
+    assert recap.reason == "track_recapture_point"
+    assert recap.source_stamp == pytest.approx(last_target_stamp)
+    assert runtime.l2_anchor is None
+
+    # 继续丢失到 5.2 s（105.40 s）：超过 track_recapture_sec=5.0 s，此时以当前位置固定锚点。
+    timeout = None
+    own_at_timeout = None
+    for index in range(51, 105):
+        now = last_target_stamp + 0.05 * index
+        own = (own[0] + 0.2, 0.0, 10.0)
+        timeout = plan_drone(runtime, "TRACK", own, None, now, now, params)
+        if timeout.reason == "hold_fixed_anchor" and own_at_timeout is None:
+            own_at_timeout = own
+
+    assert timeout is not None
+    assert timeout.reason == "hold_fixed_anchor"
+    assert own_at_timeout is not None
+    assert timeout.point == pytest.approx(own_at_timeout)
+    assert timeout.source_stamp == pytest.approx(last_target_stamp + 0.05 * 104)
+
+    measured(
+        f"2.5s={recap.reason} source={recap.source_stamp:.2f}; "
+        f"5.2s={timeout.reason} anchor_x={timeout.point[0]:.2f}"
+    )

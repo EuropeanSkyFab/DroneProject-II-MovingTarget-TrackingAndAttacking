@@ -2,7 +2,7 @@
 
 本包计算无人机编队的规划点。输入目标位置、己方状态和战术指令，输出一个 ENU 点和动作标签，发布到 `/planning/target_pose`。本包不控制飞行器，不处理避障、姿态、油门和速度闭环。
 
-测试：267 项通过（unit 239、scenario 20、sim 8），生成 25 张证据图。Humble 容器 `colcon build` 与 `colcon test` 通过：267 tests，0 errors，0 failures，0 skipped。真实视觉链路和多机 Gazebo 联调不在本包验收范围，见“已知限制”。
+测试：280 项通过（unit 248、scenario 21、sim 9、能力 2），生成 27 张证据图（纯 Python 测试套件；最新改动尚未在 Humble 容器内重跑 `colcon test`）。真实视觉链路和多机 Gazebo 联调不在本包验收范围，见“已知限制”。
 
 ## 1. 快速开始
 
@@ -105,8 +105,8 @@ ENU 原点由上游约定。本包不做坐标变换，也不定义原点，只�
 1. 接收目标帧。先过滤时间戳，再进入缓存。时间戳为零、超前、倒退或含非有限值的帧被丢弃，不进入缓存，也不参与降级计数。
 2. 20 Hz 定时器选择目标源。视觉在 `target_timeout=0.5 s` 内有新帧时优先使用视觉，否则使用外部引导。带协方差话题优先，无协方差话题在带协方差话题停 0.5 s 后回退。
 3. 每架飞机执行一次 `plan_drone()`：输入校验、更新降级级别、按级别规划、输出约束。
-4. `point` 非空时发布 JSON。`stamp` 取该帧所用数据的源头时刻；没有来源时回落到发布时刻。
-5. 中枢按自身模式和限幅执行。接口 C 的 `action` 只用于选择速度和 HOVER 点筛选，不驱动中枢模式。
+4. `point` 非空时发布 JSON。`stamp` 取发布时刻（输出护栏保证严格单调递增）；另带 `source_stamp` 表示该帧所用数据的源头时刻，没有来源时不带。
+5. 中枢按自身模式和限幅执行。`/strategy/cmd` 的 `action` 决定中枢模式，并由中枢转发给桥接选择限幅档；接口 C 回显的 `action` 只用于 HOVER 点筛选和日志对照，不驱动模式，也不改变限幅。
 
 只有 `algorithm_node.py` 依赖 ROS，其余模块可以在无 ROS 环境运行 pytest。
 
@@ -125,7 +125,7 @@ ENU 原点由上游约定。本包不做坐标变换，也不定义原点，只�
 | `plan_params.py` | 参数、默认值、合法性校验 | 其它模块不得硬编码参数 |
 | `algorithm_core.py` | 预测、拦截求解、转弯半径判定、边界裁剪，纯函数 | 不依赖 ROS，不包含动作策略 |
 | `vision_gate.py` | 视觉协方差、测距模式和话题回退 | 不修改坐标 |
-| `launch/algorithm.launch.py` | 41 个启动参数 | 不得隐藏参数 |
+| `launch/algorithm.launch.py` | 43 个启动参数 | 不得隐藏参数 |
 
 ROS 依赖约束：`src/algorithm_pkg/algorithm_pkg/` 下，`import rclpy` 只允许出现在 `algorithm_node.py`。检查命令：
 
@@ -160,11 +160,11 @@ grep -rn "import rclpy" src/algorithm_pkg/algorithm_pkg/
 
 ### TRACK
 
-目标身份未确认，或还没到攻击时机。TRACK 只发布目标的预测位置，不做 standoff 偏移。
+目标身份未确认，或还没到攻击时机。TRACK 不做 standoff 偏移，避免与中枢 5 m 环绕叠加产生双重偏移。
 
-原因：中枢的 TRACK 分支在水平距离小于 5 m 时会自行环绕（`center_node.py` 的 `TRACK_SAFE_DIST=5.0`）。本包再减一次安全距离会产生双重偏移。
-
-TRACK 的速度由中枢按自身限幅决定。`v_max=4.50` 只作兜底和巡航参考，TRACK 的点不经过该参数。
+- **可见阶段（NORMAL / 短丢失 L1）**：当目标速度已有效估计且非静止时，在预测位置基础上沿目标速度前向引导 `track_lead_sec=0.5` s（`reason="track_lead_point"`），帮助跟飞提前对准运动方向；单帧或静止目标自动退化为当前位置/预测位置（`reason="track_target_point"`）。
+- **重捕获阶段（L2 `HOLDING` 前 5 s）**：中枢在视觉断流满 `VISION_EXPIRE=2.0` s 后切到重捕获档并用规划点直飞不环绕。为跨越中枢 2.0 s 切换窗并提供 3.0 s 连续追踪，`TRACK` 在进入 L2 后若距最后有效目标观测仍未超过 `track_recapture_sec=5.0` s，不立刻锁死入 L2 时的旧己方位置，而是继续按最后有效目标速度外推重捕获引导点（`reason="track_recapture_point"`，仍保留目标源头 `source_stamp`）；超时后回落 `l2_hold`。
+- **步长与限幅**：`max_step_track=0.225` m/帧（20 Hz 下 4.5 m/s），已与最新 `main` 桥接常规档 `max_step_default=0.225` 对齐；`v_max=4.50` 作兜底和巡航参考。视觉跟飞时中枢发给桥接的是视觉点，规划步长不参与；重捕获及纯规划点驱动时段按 `0.225` m/帧推进。
 
 ### INTERCEPT
 
@@ -268,26 +268,29 @@ L1 继续发外推点。L2 在进入时捕获己方位置，之后发同一个�
 
 ## 7. 参数
 
-全部参数在 `launch/algorithm.launch.py`，共 41 个。下表是关键运行值。
+全部参数在 `launch/algorithm.launch.py`，共 43 个。下表是关键运行值。
 
 | 参数 | 默认值 | 单位 | 含义 | 来源 |
 |---|---:|---|---|---|
 | `v_max` | 4.50 | m/s | 兜底和巡航速度 | 本机实测 5.49，保守取 4.50 |
 | `v_max_intercept` | 7.60 | m/s | 拦截速度上限 | 桥接 INTERCEPT 档 |
 | `v_max_attack` | 12.40 | m/s | 攻击速度上限 | 桥接 ATTACK 档 |
-| `a_max` | 9.79 | m/s² | 最大水平加速度 | 本机实测 |
-| `yaw_rate_max` | 3.009 | rad/s | 最大偏航角速度 | 本机实测 172.4°/s |
+| `a_max` | 9.79 | m/s² | 最大水平加速度 | 保持 9.79；PX4 v1.17 实测 P95=9.72、瞬时峰值 11.50（`MPC_ACC_HOR_MAX=10.5`）。若局部机动只跑到 `MPC_ACC_HOR=8.0`，`R_min` 会低估约 18% |
+| `yaw_rate_max` | 3.009 | rad/s | 最大偏航角速度 | 本机实测 172.4°/s（飞控 README 实测 174.4°/s） |
 | `t_go_max` | 8.0 | s | 最大拦截时间 | 初值 |
 | `max_age` | 1.0 | s | 目标采样最大年龄 | 初值 |
 | `max_pred_age` | 0.45 | s | 预测点最大年龄 | 0.5 s 边界会抖进 L1，取 0.45 |
 | `t_extrap_max` | 1.0 | s | L1 外推上限 | 与 `max_age` 对齐 |
-| `ego_timeout` | 1.0 | s | 己方状态最大年龄 | 己方状态超时参数 |
+| `track_lead_sec` | 0.5 | s | TRACK 可见前向引导时间 | 沿目标速度外推；单帧/静止退化为纯目标点 |
+| `track_recapture_sec` | 5.0 | s | TRACK 重捕获外推上限 | 覆盖中枢 `VISION_EXPIRE=2.0` s + 3.0 s 重捕获；超时后回落 `l2_hold` |
+| `ego_timeout` | 1.0 | s | 己方状态最大年龄 | 刻意早于系统 failsafe 1.5 s，属安全侧降级 |
+| `publish_rate_hz` | 20.0 | Hz | 规划定时器频率 | 与桥接 `_REF_STEP_HZ=20` 对齐，不要单独改 |
 | `min_distance` | 0.5 | m | 目标最小距离 | 实测无抽搐或过冲 |
 | `d_tail` | 4.0 | m | 尾随距离 | 实测可用 |
 | `min_alt` / `safe_alt` / `max_alt` | 3 / 5 / 50 | m | 高度边界 | 与中枢一致 |
 | `max_xy` | 1000 | m | 水平边界 | 与中枢 `MAX_XY_DIST` 一致 |
 | `max_step` | 0.30 | m/帧 | 单帧位移兜底 | 动作专用值优先 |
-| `max_step_track` | 0.14 | m/帧 | TRACK 单帧位移 | 桥接常规档 |
+| `max_step_track` | 0.225 | m/帧 | TRACK 单帧位移 | 与桥接常规档 `max_step_default=0.225`（4.5 m/s）对齐 |
 | `max_step_intercept` | 0.38 | m/帧 | INTERCEPT 单帧位移 | 桥接 INTERCEPT 档 |
 | `max_step_attack` | 0.62 | m/帧 | ATTACK 单帧位移 | 桥接 ATTACK 档 |
 | `max_step_recover` | 0.2 | m/帧 | 恢复第一帧的跳变上限 | 实测保持 0.2 |
@@ -297,9 +300,9 @@ L1 继续发外推点。L2 在进入时捕获己方位置，之后发同一个�
 | `vision_cov_min_z` | 0.0 | m | 目标最低高度 | 地面目标可为 0 |
 | `vision_legacy_timeout` | 0.5 | s | 带协方差话题停多久后回退无协方差话题 | 兼容回退窗口 |
 
-代码兜底值和 launch 不同：`PlanParams` 的 `v_max` / `v_max_intercept` / `v_max_attack` 兜底是 6.0，`a_max` 是 2.0，`yaw_rate_max` 是 90°/s。这些只用于单元测试和未加载 launch 的调试，不要拿来验收。
+代码兜底值和 launch 不同：`PlanParams` 的 `v_max` / `v_max_intercept` / `v_max_attack` 兜底是 6.0，`a_max` 是 2.0，`yaw_rate_max` 是 90°/s，`track_lead_sec` / `track_recapture_sec` 代码兜底是 `0.0`。这些只用于单元测试和未加载 launch 的调试，不要拿来验收。
 
-单帧位移按动作分档：TRACK 0.14、INTERCEPT 0.38、ATTACK 0.62，`max_step=0.30` 只作兜底。层级顺序是：动作专用值优先，没有时用 `max_step`。`0` 表示不限幅，只用于调试。
+单帧位移按动作分档：TRACK 0.225、INTERCEPT 0.38、ATTACK 0.62，`max_step=0.30` 只作兜底。层级顺序是：动作专用值优先，没有时用 `max_step`。`0` 表示不限幅，只用于调试。
 
 ## 8. 接口
 
@@ -325,25 +328,29 @@ L1 继续发外推点。L2 在进入时捕获己方位置，之后发同一个�
 
 | 话题 | 类型 | 字段 |
 |---|---|---|
-| `/planning/target_pose` | `std_msgs/String` | `drone_id`、`stamp`、`x`、`y`、`z`、`action` |
+| `/planning/target_pose` | `std_msgs/String` | `drone_id`、`stamp`、`x`、`y`、`z`、`action`；有来源时附 `source_stamp` |
 
 单话题，多机通过 `drone_id` 区分。每架飞机各有一个 publisher，均发布到同一话题。接口 C 即该话题。
 
-`stamp` 取该帧所用数据的源头时刻：
+`stamp` 取发布时刻，由 `safety_guard` 第 6 步保证严格单调递增；中枢用它判断消息新鲜度，它不表示数据有多旧。
+
+`source_stamp` 取该帧规划实际使用的数据源头时刻，只用于联调溯源：
 
 - 跟踪、拦截、攻击用目标采样的 `stamp`。
 - HOVER、L2 固定点、L3 保持点和 ATTACK 保持点用当前己方状态的 `stamp`。
-- 没有来源时回落到发布时刻。
+- 没有来源时不带这个字段。
 
-JSON 只包含上述 6 个字段。`reason`、`level`、`reachable`、`guard_notes` 只出现在节点日志，不随消息发布。未发点时，通过日志 `本帧不发点：level=… reason=…` 查原因。
+2026-11-30 联控对接说明要求接口 C 的 `stamp` 改为发送时刻；本包按此实现，接口规范文本已同步。中枢如果仍要判断“数据有多旧”，应读 `source_stamp`；只读 `stamp` 会把 L1 外推点当成新数据。
+
+JSON 只包含上述字段（`source_stamp` 有来源时才带）。`reason`、`level`、`reachable`、`guard_notes` 只出现在节点日志，不随消息发布。未发点时，通过日志 `本帧不发点：level=… reason=…` 查原因。
 
 ## 9. 已知限制与未决项
 
 ### 外部系统限制
 
 1. 中枢收不到新规划点时会保留上一帧最多 2 s，实测 1.98 s。本包的 L3 保持点只能覆盖上一帧点，不能取消中枢的保留逻辑。`no_plan` 不等于立即停止。
-2. 中枢 TRACK 分支在视觉目标新鲜时优先使用视觉，不读取规划点。TRACK 场景的飞行轨迹不能作为算法验收依据。
-3. 接口 C 的 `action` 不驱动中枢模式，也不影响中枢限幅。中枢只在 HOVER 时用它筛选规划点。
+2. 中枢 TRACK 是两态：视觉跟飞时用视觉点，并在 5 m 内做切向环绕；视觉丢失满 2 s 后切重捕获，改用规划点、直飞不环绕。丢失后的前 2 s 仍沿用最后一帧视觉点，距离近时也会绕这个位置，这段时间不能作为算法验收依据。
+3. 接口 C 的 `action` 不驱动中枢模式，也不影响中枢限幅。中枢只在 HOVER 时用它筛选规划点（W-02）。驱动桥接限幅的是 `/strategy/cmd` 的 `action`，由中枢转发。
 4. 两层 `max_step` 同时生效：策略层以己方当前位置为基准限制一次，输出约束再以上一帧发布的点为基准限制一次。两次取更保守的结果。
 5. mock 环境的实际限幅是 10 / 6 / 3 m/s，低于配置值。mock 实测速度不代表飞行器能力。
 
@@ -351,13 +358,13 @@ JSON 只包含上述 6 个字段。`reason`、`level`、`reachable`、`guard_not
 
 | ID | 状态 | 说明 |
 |---|---|---|
-| W-02 | 未合入 | 中枢侧需要支持 HOVER 读规划点；本包不含中枢代码，联调前确认系统侧已实现。 |
-| W-05 | 未统一 | 断联 failsafe 时间有 0.5、1.0、1.5、3.0 s 多个口径。 |
-| W-06 | 未统一 | 规范写返航回起飞点，中枢代码飞各自停机坪。 |
+| W-02 | 已完成 | 中枢 HOVER 分支已用 `resolve_hover_point` 优先读规划点（带 action 与 0.8 s 时效筛选），已合入 main。 |
+| W-05 | 已统一 | 断联 failsafe 统一为 1.5 s：桥接 `heartbeat_timeout=1.5`，中枢 `link_status` 的 LOST 阈值也是 1.5。规划 `ego_timeout=1.0 s` 刻意早于 failsafe。 |
+| W-06 | 已统一 | 停机坪统一为 (0,0)/(0,3)/(0,6)：world、`flight_ctrl_swarm.launch.py`、`start_px4_swarm.sh`、中枢 RETURN 与接口规范都已对齐。 |
 | W-08 | 部分 | 算法支持带协方差的视觉话题；真实视觉未交付，目标高度方案未定。 |
 | W-09 | 部分 | 中枢有动作白名单和 `RESUME_PATROL` 保护；算法没有 GROUND 状态门。 |
-| W-11 | 部分 | `v_max_attack`、分档步长与桥接一致；`a_max` / `yaw_rate_max` 用本机实测 9.79 / 172.4，接口规范给的是理论值 10.82 / 185.2，权威值待团队确认。 |
-| W-12 | 部分 | L2 发固定锚点；`action` 不切 HOVER，恢复时由谁切回原动作未定。 |
+| W-11 | 已说明风险 | `v_max_attack`、分档步长 `0.225/0.38/0.62` 已与桥接全齐；`a_max=9.79` / `yaw_rate_max=172.4°/s` 与飞控 README PX4 v1.17 实测（`ax/ay` P95 `9.72`、瞬时峰值 `11.50`、`MPC_ACC_HOR_MAX=10.5`、yaw `174.4°/s`）基本一致。风险：若局部段受限于 `MPC_ACC_HOR=8.0`，`R_min` 会被低估约 18%。 |
+| W-12 | 部分 | 非 TRACK 动作在 L2 发固定锚点；TRACK 在 `track_recapture_sec=5.0` s 内持续外推重捕获、超时后发 `l2_hold`；`action` 不切 HOVER，恢复时由谁切回原动作未定。 |
 
 ### 不在本包范围
 
@@ -374,13 +381,16 @@ JSON 只包含上述 6 个字段。`reason`、`level`、`reachable`、`guard_not
 
 | 层 | 数量 | 内容 |
 |---|---:|---|
-| 单元测试 | 239 | 几何、策略、降级、护栏、适配、参数、视觉门 |
-| 情景测试 | 20 | 单点行为 7、场景定义 8、视觉门 5 |
-| 多帧仿真 | 8 | 追逃降级、L3 保持、3 条多帧场景、级别覆盖汇总、3D 爬升、双机主攻/警戒 |
+| 单元测试 | 248 | 几何、策略、降级、护栏、适配、参数、视觉门 |
+| 情景测试 | 21 | 单点行为 7、场景定义 8、视觉门 6 |
+| 多帧仿真 | 9 | 追逃降级、L3 保持、3 条多帧场景、级别覆盖汇总、3D 爬升、双机主攻/警戒、TRACK 跨切换窗重捕获 |
+| 极限能力 | 2 | 能力基线（14.80 / 0.74）追逃命中与 ATTACK 速度对照，不是交付验收 |
 | 联调脚本 | 3 个 | 节点冒烟、失效注入、多机隔离，需要 ROS |
 | 物理仿真 | 4 个场景 + 探针 | PX4/Gazebo 闭环，需要容器 |
 
-情景和多帧测试通过 `scenario_chart` 生成证据图，unit 测试不加载 matplotlib。图型选择、标题、标注和 3D 规则见测试方法第 5 节。测试基线是 `v_max=4.50`、`v_max_intercept=7.60`、`v_max_attack=14.80`、`max_step=0.74`。生产 launch 用 12.40 和分档步长。这条差异是有意的：单元测试覆盖生产参数。
+情景和多帧测试通过 `scenario_chart` 生成 27 张证据图，unit 测试不加载 matplotlib。图型选择、标题、标注和 3D 规则见测试方法第 5 节。
+
+场景与仿真的行为测试使用生产基线，参数从 `launch/algorithm.launch.py` 解析（`test/support/params.py`），不再手写第二份副本：`v_max_attack=12.40`、分档步长 0.225/0.38/0.62、`track_lead_sec=0.5`、`track_recapture_sec=5.0`、`max_pred_age=0.45`。另有一套能力基线（`v_max_attack=14.80`、`max_step=0.74`），只用于 `test/sim/test_capability_baseline.py`，说明速度和单帧位移的上限，不是交付验收结论。生产基线不能只看条数：改 launch 参数后，行为测试的期望值也要同步重算。
 
 视觉门禁用 `test/support/vision_mock.py` 注入延迟、噪声和丢帧。mock 参数是假设值，不能把 mock 通过写成真实视觉通过。
 
@@ -399,8 +409,8 @@ JSON 只包含上述 6 个字段。`reason`、`level`、`reachable`、`guard_not
 
 ## 12. 未完成事项
 
-1. **最新 main 尚未合入。** 当前包单独验收；main 还有中枢 HOVER 读规划点、带协方差视觉、防撞消抖、桥接断链 RTL 和三机启动器。合并后需要重新跑中枢/视觉联调。另有 `px4_msgs` 与本地 PX4 v1.17 的字段差异：直接用 latest main 的 `px4_msgs` 配 v1.17 会出现 RTPS 长度错误，合并时一并处理。
+1. **已基于最新 main。** 当前分支已基于 `origin/main`（`5421f15`），中枢两态 TRACK、带协方差视觉、桥接 4.5 m/s 常规档（`max_step_default=0.225`）、停机坪 `(0,0)/(0,3)/(0,6)` 均已合入。合并后仍需重跑中枢/视觉联调。另有 `px4_msgs` 与本地 PX4 v1.17 的字段差异：直接用 latest main 的 `px4_msgs` 配 v1.17 会出现 RTPS 长度错误，联调时一并处理。
 2. **双机正式配置未落库。** 中枢、桥接和算法仍按 `drone_1..3` 启动；双机基线是用临时 2 架 PX4、2 路桥接和 3 机节点（drone_3 静默）跑通的，还没有正式的 2 机 launch 和双机探针。
-3. **TRACK 分工未定。** 中枢 TRACK 使用全局视觉点并加切向环绕，算法规划点不参与 TRACK 控制；双机同目标需要先定主攻/警戒或环绕归属。当前双机测试只覆盖“主攻 ATTACK + 警戒 HOVER”。
+3. **TRACK 本包改动已落地，跨包项仍待联控拍板。** 算法侧已完成 `max_step_track=0.225`、`track_lead_sec=0.5`（可见前向引导）和 `track_recapture_sec=5.0`（跨越中枢 `VISION_EXPIRE=2.0` s 切换窗连续重捕获，超时回落 `l2_hold`），以及 `a_max=9.79` 的实测依据与风险注释。视觉丢失 `0～2` s 中枢过渡窗是否继续环绕、多机搜索扇区协议、真实视觉与整栈 SITL 闭环等跨包遗留项见 [临时-跨包未改项-2026-12-02.md](docs/临时-跨包未改项-2026-12-02.md)。
 4. **真实视觉未打通。** camera relay（P5-01）仍因 protobuf 与 `gz.msgs10` 不兼容而阻塞；视觉门测试用 mock，真实视觉下的双机不能验收。
 5. **三机/多机 Gazebo 不在本包范围。** 三机由中枢负责；本包只保证同一目标下各机的模式、状态、FSM、锚点和发布互不串。

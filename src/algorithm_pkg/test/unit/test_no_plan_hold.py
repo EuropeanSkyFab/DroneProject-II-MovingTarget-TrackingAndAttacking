@@ -67,6 +67,7 @@ def test_l3_target_invalid_holds_current_ego(measured):
     data = payload("drone_1", 100.05, second)
     assert (data["x"], data["y"], data["z"]) == pytest.approx(OWN)
     assert data["stamp"] == pytest.approx(100.05)
+    assert data["source_stamp"] == pytest.approx(100.05)
 
     measured(
         f"第 1 帧 {first.level}/{first.reason} 不发点；"

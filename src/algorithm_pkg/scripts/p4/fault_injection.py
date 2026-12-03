@@ -3,7 +3,7 @@
 场景（本机时间轴，20Hz）：
   0.5  TRACK
   2.0-2.6  目标短断流 0.6s        -> NORMAL->EXTRAPOLATING
-  4.0-6.2  目标长断流 2.2s        -> EXTRAPOLATING->HOLDING（保持点继续发）
+  4.0-6.2  目标长断流 2.2s        -> EXTRAPOLATING->HOLDING（重捕获引导点继续发）
   6.5  目标时间戳回退 -5s         -> 丢弃外部目标帧：stamp_reversed
   7.7  目标未来时间戳 +5s         -> 丢弃外部目标帧：stamp_future
   8.9  目标零时间戳               -> 丢弃外部目标帧：stamp_zero

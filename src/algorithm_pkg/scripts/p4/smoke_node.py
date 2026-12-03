@@ -98,10 +98,10 @@ def main() -> int:
     track = window(node.messages, 0.9, 2.2)
     checks.append(
         (
-            "TRACK 发受限预测点(own+0.62)",
+            "TRACK 发受限预测点(own+0.225)",
             len(track) >= 5
             and all(d.get("action") == "TRACK" for _, _, d in track)
-            and all(abs(float(d.get("x", 0.0)) - 0.62) < 0.05 for _, _, d in track)
+            and all(abs(float(d.get("x", 0.0)) - 0.225) < 0.05 for _, _, d in track)
             and all(abs(float(d.get("z", 0.0)) - 10.0) < 0.05 for _, _, d in track),
             f"count={len(track)}, sample={track[-1][2] if track else None}",
         )

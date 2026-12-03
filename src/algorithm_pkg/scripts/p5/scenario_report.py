@@ -91,7 +91,7 @@ def report(directory: str, ids: Optional[List[str]] = None) -> int:
             state,
             plan,
             start_t=_first_mode_time(plan),
-            v_max=14.8 if scenario.mode == "ATTACK" else 7.6,
+            v_max=12.4 if scenario.mode == "ATTACK" else 7.6,
         )
         passed, _detail = verdict(scenario, metrics)
         mark = "PASS" if passed else "FAIL"
