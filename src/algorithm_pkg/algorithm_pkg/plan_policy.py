@@ -162,6 +162,7 @@ def plan(
         own_velocity=own_velocity,
         a_max=params.a_max,
         omega_max=params.yaw_rate_max,
+        track_lead_sec=params.track_lead_sec,
     )
     if solution.point is None:
         # ATTACK 无解时这里就是 None；不会伪造尾随点。

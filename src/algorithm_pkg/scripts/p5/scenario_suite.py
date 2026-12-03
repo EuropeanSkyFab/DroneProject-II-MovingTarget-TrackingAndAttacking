@@ -255,7 +255,7 @@ def run_scenario(scenario: Scenario, out_dir: str) -> Dict[str, object]:
                 break
         paths = node.write_csv(out_dir)
         start_t = node.mode_time if node.mode_time is not None else 0.0
-        v_max = 14.8 if scenario.mode == "ATTACK" else 7.6
+        v_max = 12.4 if scenario.mode == "ATTACK" else 7.6
         metrics = evaluate(
             scenario, node.state, node.plans, start_t=start_t, v_max=v_max
         )

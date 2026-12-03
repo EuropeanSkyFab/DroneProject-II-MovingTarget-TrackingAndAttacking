@@ -21,9 +21,8 @@ P1/P2/P3 的纯函数里。
 # !    保持点（第一次进 L3 时的己方位置），覆盖中枢保留的上一帧点；己方
 # !    状态失效时不发布，也不伪造“清空”消息。中枢仍会保留上一帧点
 # !    最多 2.0s（实测 1.98s）。
-# ! 3) max_step 默认 0.30 = 宪章 V_max 6.0 m/s × 0.05s。飞控步长 0.62
-# !    对应 12.4 m/s，与《内部分工细节》的 V_max 冲突，因此默认取 0.30。
-# !    若宪章更新，要同步改 launch、节点默认值和测试断言。
+# ! 3) 单帧步长按动作分档（launch 默认 TRACK 0.225 / INTERCEPT 0.38 / ATTACK 0.62，
+# !    max_step=0.30 作兜底）。修改参数时需同步 launch、节点默认值与测试断言。
 
 from __future__ import annotations
 
@@ -39,7 +38,7 @@ from algorithm_pkg.algorithm_core import (
     predict_target,
 )
 from algorithm_pkg.degrade_fsm import DegradeFSM
-from algorithm_pkg.degrade_policy import plan_with_degrade
+from algorithm_pkg.degrade_policy import TRACK_RECAPTURE_REASON, plan_with_degrade
 from algorithm_pkg.plan_params import PlanParams
 from algorithm_pkg.plan_policy import hover_in_envelope
 from algorithm_pkg.plan_types import PLAN_ACTIONS, PlanResult
@@ -480,8 +479,10 @@ def plan_drone(
         ego_velocity=ego_velocity,
     )
 
-    # ! L2 的固定锚点在进入 HOLDING 的第一帧捕获；目标恢复后清空。
-    if result.level == "HOLDING":
+    # ! L2 默认进入 HOLDING 时捕获己方固定锚点，目标恢复后清空；
+    # ! 但 TRACK 在重捕获窗口内输出的是外推重捕获引导点，此时不捕获锚点，
+    # ! 直到重捕获超时切回保持点时才以当前位置固定锚点。
+    if result.level == "HOLDING" and result.reason != TRACK_RECAPTURE_REASON:
         held = l2_hold(runtime, result, own, now, params)
         if held is not None:
             result = held
@@ -514,8 +515,19 @@ def plan_drone(
     elif result.level != "NO_PLAN":
         runtime.l3_anchor = None
 
+    last_valid_target = runtime.fsm.last_valid_target
+    last_target_stamp = (
+        last_valid_target.stamp
+        if last_valid_target is not None
+        else None
+    )
     result = _attach_source_stamp(
-        result, action, target, ego_stamp, runtime.prev_result
+        result,
+        action,
+        target,
+        ego_stamp,
+        runtime.prev_result,
+        last_target_stamp=last_target_stamp,
     )
     runtime.prev_result = result
     return result
@@ -527,13 +539,15 @@ def _attach_source_stamp(
     target: Optional[TargetState],
     ego_stamp: Optional[float],
     prev_result: Optional[PlanResult],
+    *,
+    last_target_stamp: Optional[float] = None,
 ) -> PlanResult:
     """给要发布的点补上“这帧规划用的源头时刻”。
 
     规则与接口语义对应：
 
     - 正常跟踪/拦截/攻击：用目标采样的 ``stamp``；
-    - L1 外推：仍用参与外推的最新目标采样 ``stamp``；
+    - L1 外推与 TRACK 重捕获外推：用参与外推的最新目标采样 ``stamp``；
     - L2 固定点：用己方状态时刻；
     - L1 几何回退：沿用上一有效点的 ``source_stamp``；
     - L3 固定点：用己方状态时刻；
@@ -548,9 +562,18 @@ def _attach_source_stamp(
     reason = result.reason
     source: Optional[float] = None
 
-    hold_reason = reason.startswith("hold_") or result.level == "HOLDING"
+    hold_reason = reason.startswith("hold_") or (
+        result.level == "HOLDING" and reason != TRACK_RECAPTURE_REASON
+    )
     l3_hold_reason = reason.startswith(NO_PLAN_HOLD_PREFIX)
-    if reason in (ATTACK_HOLD_REASON, L2_HOLD_REASON):
+    if reason == TRACK_RECAPTURE_REASON:
+        if target is not None:
+            source = target.stamp
+        elif last_target_stamp is not None:
+            source = last_target_stamp
+        else:
+            source = ego_stamp
+    elif reason in (ATTACK_HOLD_REASON, L2_HOLD_REASON):
         source = ego_stamp
     elif l3_hold_reason:
         # L3 固定点是己方位置，stamp 必须用当前己方状态时刻，

@@ -62,7 +62,7 @@ def test_l3_target_invalid_holds_current_ego(measured, scenario_chart):
         "#F2D7C8",
     )
     scenario_chart.note(
-        "参数：生产基线 v_max=4.50、分档步长 0.14/0.38/0.62；action=TRACK；"
+        "参数：生产基线 v_max=4.50、分档步长 0.225/0.38/0.62；action=TRACK；"
         "己方固定 (0,0,5)。\n"
         "2.00 s 目标速度 NaN，第 1 帧仍 NORMAL；2.05 s 进 L3，"
         "适配层发己方当前位置；3.00 s 目标恢复，先 HOLDING 再 NORMAL。"

@@ -195,10 +195,10 @@ def test_multiframe_track_short_occlusion(measured, scenario_chart):
     scenario_chart.configure(
         headline="短遮挡 0.6 s：TRACK 进 L1 继续外推，2.65 s 恢复确认后回 NORMAL",
         subtitle="目标 (20,0,10) 东 3 m/s，2.0 s 转北 3 m/s，2.0～2.6 s 遮挡；"
-                 "参数：生产基线 v_max=4.50 m/s、分档步长 0.14/0.38/0.62 m/帧。",
+                 "参数：生产基线 v_max=4.50 m/s、分档步长 0.225/0.38/0.62 m/帧。",
     )
     scenario_chart.note(
-        "参数：生产基线 v_max=4.50、分档步长 0.14/0.38/0.62、"
+        "参数：生产基线 v_max=4.50、分档步长 0.225/0.38/0.62、"
         "max_pred_age=0.45、t_extrap_max=1.0；action=TRACK。\n"
         "拐点：100.00 目标丢失；100.05 进 L1；102.65 进 HOLDING；"
         "102.75 回 NORMAL。"
@@ -233,7 +233,7 @@ def test_multiframe_track_short_occlusion(measured, scenario_chart):
 
     recovered = records[2.75].result
     assert recovered.level == "NORMAL"
-    assert recovered.reason == "track_target_point"
+    assert recovered.reason == "track_lead_point"
     assert should_publish(recovered)
     # 目标已转向北，恢复后的发点 y 应跟随。
     assert recovered.point[1] > 0.0

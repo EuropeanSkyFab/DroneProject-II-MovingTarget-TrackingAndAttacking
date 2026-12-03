@@ -127,6 +127,8 @@ def test_p3_defaults_are_documented_initial_values(measured):
     assert params.hold_point_source == "last_valid"
     assert params.ego_timeout == pytest.approx(1.0)
     assert params.target_min_alt == pytest.approx(0.0)
+    assert params.track_lead_sec == pytest.approx(0.0)
+    assert params.track_recapture_sec == pytest.approx(0.0)
 
     measured(
         f"t_extrap_max={params.t_extrap_max:.1f}s, n_enter={params.n_enter}, "
@@ -180,6 +182,10 @@ def test_max_step_none_means_no_limit(measured):
         {"ego_timeout": 0.0},
         {"target_min_alt": -1.0},
         {"target_min_alt": 60.0},
+        {"track_lead_sec": -0.1},
+        {"track_lead_sec": math.nan},
+        {"track_recapture_sec": -1.0},
+        {"track_recapture_sec": math.inf},
         {"v_max": math.nan},
         {"t_go_max": math.inf},
         {"min_alt": math.nan},
@@ -212,11 +218,11 @@ def test_max_step_for_action_uses_override_or_fallback(measured):
     """
     params = PlanParams(
         max_step=0.30,
-        max_step_track=0.14,
+        max_step_track=0.225,
         max_step_intercept=0.38,
         max_step_attack=0.62,
     )
-    assert params.max_step_for("TRACK") == pytest.approx(0.14)
+    assert params.max_step_for("TRACK") == pytest.approx(0.225)
     assert params.max_step_for("intercept") == pytest.approx(0.38)
     assert params.max_step_for(" Attack ") == pytest.approx(0.62)
     assert params.max_step_for("HOVER") == pytest.approx(0.30)
@@ -226,4 +232,4 @@ def test_max_step_for_action_uses_override_or_fallback(measured):
     assert fallback.max_step_for("TRACK") == pytest.approx(0.74)
     assert fallback.max_step_for("ATTACK") == pytest.approx(0.74)
 
-    measured("TRACK 0.14 / INTERCEPT 0.38 / ATTACK 0.62 / 其他回落到 max_step")
+    measured("TRACK 0.225 / INTERCEPT 0.38 / ATTACK 0.62 / 其他回落到 max_step")

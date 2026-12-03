@@ -30,8 +30,12 @@ def generate_launch_description():
                 {'v_max': 4.50},            # V_cruise：理论 4.50，实测 5.49，保守取 4.50
                 {'v_max_intercept': 7.60},  # INTERCEPT 档：桥接 0.38×20 = 7.60
                 {'v_max_attack': 12.40},    # ATTACK 档：与桥接上限一致；实测约 6.2 m/s
-                {'a_max': 9.79},            # 本机实测 a_max
-                {'yaw_rate_max': 3.009324816594666},  # 172.4 deg/s，本机实测
+                # ! a_max 保持 9.79：飞控在当前 PX4 v1.17 (MPC_ACC_HOR_MAX=10.5) 下
+                # ! 实测 INTERCEPT ax/ay 第 95 百分位为 9.72 m/s²、瞬时峰值 11.50 m/s²，
+                # ! 证明 10.5 上限可达。风险：9.79 略高于 95% 持续值 9.72，若个别转弯
+                # ! 仅发挥 MPC_ACC_HOR=8.0，R_min 会偏小约 18%，边缘拦截点可能先判可达再转不过来。
+                {'a_max': 9.79},            # 本机实测 a_max（对比 P95=9.72）
+                {'yaw_rate_max': 3.009324816594666},  # 172.4 deg/s，本机实测（峰值 174.4）
                 {'t_go_max': 8.0},
 
                 # P1 目标估计窗口；视觉 10Hz 时 1s 内通常有 5~10 帧。
@@ -51,10 +55,10 @@ def generate_launch_description():
                 {'max_xy': 1000.0},
 
                 # ! 单帧最大跳变按动作分档，与桥接档位一致：
-                # ! TRACK 0.14（2.8 m/s×0.05）、INTERCEPT 0.38、ATTACK 0.62。
+                # ! TRACK 0.225（4.5 m/s×0.05）、INTERCEPT 0.38、ATTACK 0.62。
                 # ! max_step 只作兜底；参数来源见 README 参数表。
                 {'max_step': 0.30},
-                {'max_step_track': 0.14},
+                {'max_step_track': 0.225},
                 {'max_step_intercept': 0.38},
                 {'max_step_attack': 0.62},
                 {'target_timeout': 0.5},
@@ -86,6 +90,14 @@ def generate_launch_description():
                 {'hold_point_source': 'last_valid'},
                 {'ego_timeout': 1.0},
                 {'target_min_alt': 0.0},
+
+                # ---------------- TRACK 重捕获引导参数 ----------------
+                # ? track_lead_sec=0.5：可见期沿目标速度前向引导 0.5 s，
+                # ? 视觉丢失瞬间规划点已在目标运动前方；静止或单帧目标不生效。
+                # ? track_recapture_sec=5.0：需覆盖中枢 VISION_EXPIRE=2.0 s 切换窗
+                # ? 并留出 3.0 s 追击裕量，超时后落回 L2 固定锚点。
+                {'track_lead_sec': 0.5},
+                {'track_recapture_sec': 5.0},
             ],
         )
     ])

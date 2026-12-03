@@ -63,7 +63,7 @@ def test_multiframe_3d_target_climb(measured, scenario_chart):
     scenario_chart.configure(
         headline="3D 爬升目标：TRACK 跟预测点，高度从 5 m 升到 17 m",
         subtitle="目标 (20,0,5) 向东 2 m/s、向上 2 m/s；己方从 (0,0,5) 起飞；"
-                 "参数：生产基线 v_max=4.50 m/s，TRACK 步长 0.14 m/帧。",
+                 "参数：生产基线 v_max=4.50 m/s，TRACK 步长 0.225 m/帧。",
     )
 
     total = int(round(DURATION / DT)) + 1

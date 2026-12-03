@@ -48,7 +48,7 @@ def test_scenario1_hover_holds_entry_anchor(measured, scenario_chart):
 
     scenario_chart.configure(
         headline="HOVER：进入时锚点固定，己方漂 8 m 后发点仍是 (10,20,5)",
-        subtitle="参数：生产基线 v_max=4.50 m/s，分档步长 0.14/0.38/0.62 m/帧；"
+        subtitle="参数：生产基线 v_max=4.50 m/s，分档步长 0.225/0.38/0.62 m/帧；"
                  "5 帧，20 Hz；目标缺失不驱动降级状态机。",
     )
 
@@ -97,15 +97,15 @@ def test_scenario1_hover_holds_entry_anchor(measured, scenario_chart):
 def test_scenario2_single_frame_target_is_not_chased(measured, scenario_chart):
     """场景：目标只在 t=100.00 s 出现一帧，位置 (30,10,5) m；己方在 (28,10,5) m，随后两帧目标消失。
 
-    预期：单帧估不出速度，velocity_valid=False。TRACK 只发最后位置方向上的
-    0.14 m 点；INTERCEPT 首帧以 velocity_unavailable 拒发，目标消失后进 L1
-    也只发保持点，不追。
+    预期：单帧估不出速度，velocity_valid=False。TRACK 不做前向引导，只发最后
+    位置方向上的 0.225 m 点；INTERCEPT 首帧以 velocity_unavailable 拒发，目标
+    消失后进 L1 也只发保持点，不追。
     """
     own = (28.0, 10.0, 5.0)
     scenario_chart.configure(
-        headline="单帧目标：估不出速度，TRACK 只发 0.14 m，INTERCEPT 拒发",
+        headline="单帧目标：估不出速度，TRACK 只发 0.225 m，INTERCEPT 拒发",
         subtitle="目标只在 t=100.00 s 出现一帧；v_max=4.50 m/s，"
-                 "v_max_intercept=7.60 m/s，TRACK 步长 0.14 m/帧。",
+                 "v_max_intercept=7.60 m/s，TRACK 步长 0.225 m/帧。",
     )
     target = predict_target(
         [TargetSample(stamp=100.0, x=30.0, y=10.0, z=5.0)],
@@ -130,8 +130,8 @@ def test_scenario2_single_frame_target_is_not_chased(measured, scenario_chart):
 
     assert should_publish(track1)
     assert track1.reason == "track_target_point"
-    assert track1.point == pytest.approx((28.14, 10.0, 5.0))
-    assert abs(track1.point[0] - own[0]) == pytest.approx(0.14)
+    assert track1.point == pytest.approx((28.225, 10.0, 5.0))
+    assert abs(track1.point[0] - own[0]) == pytest.approx(0.225)
     assert not should_publish(intercept1)
     assert intercept1.reason == "velocity_unavailable"
     assert intercept1.level == "NORMAL"
@@ -177,7 +177,7 @@ def test_scenario2_single_frame_target_is_not_chased(measured, scenario_chart):
     )
     assert track3.level == "EXTRAPOLATING"
     assert track3.reason == "track_target_point"
-    assert track3.point == pytest.approx((28.14, 10.0, 5.0))
+    assert track3.point == pytest.approx((28.225, 10.0, 5.0))
     assert intercept3.level == "EXTRAPOLATING"
     assert intercept3.reason == "hold_fallback_velocity_unavailable"
     assert intercept3.point == pytest.approx(own)
@@ -206,7 +206,8 @@ def test_scenario3_constant_velocity_is_estimated_and_extrapolated(measured, sce
     """场景：目标从 (20,0,10) m 以 4 m/s 沿 +x 匀速直线飞，20 Hz 连采 5 帧；now=100.30 s 时规划。
 
     预期：P1 用 5 帧最小二乘拟合出 v=(4,0,0)，把最新采样外推到
-    (21.2,0,10)。TRACK 点=外推位置与 0.14 m 步长取近；INTERCEPT 解出
+    (21.2,0,10)。TRACK 叠加 0.5 s 前向引导到 (23.2,0,10) 并受步长 0.225 m 裁剪
+    发 (21.125,0,10)（reason=track_lead_point）；INTERCEPT 解出
     t_go≈5.889 s，原始拦截点≈(44.76,0,10)，受 INTERCEPT 步长 0.38 裁剪
     后发 (0.38,0,10)。
     """
@@ -223,9 +224,9 @@ def test_scenario3_constant_velocity_is_estimated_and_extrapolated(measured, sce
     assert state is not None
     assert state.velocity == pytest.approx((4.0, 0.0, 0.0))
     scenario_chart.configure(
-        headline="匀速目标：5 帧拟合 4 m/s，TRACK 跟外推点，INTERCEPT 取最早根",
-        subtitle="目标外推到 (21.2,0,10)；INTERCEPT t_go=5.889 s，"
-                 "原始点 (44.76,0,10)，TRACK 步长 0.14、INTERCEPT 步长 0.38。",
+        headline="匀速目标：5 帧拟合 4 m/s，TRACK 前向引导，INTERCEPT 取最早根",
+        subtitle="目标外推到 (21.2,0,10)，TRACK 引导到 (23.2,0,10)；"
+                 "INTERCEPT t_go=5.889 s，TRACK 步长 0.225、INTERCEPT 步长 0.38。",
     )
     assert state.position == pytest.approx((21.2, 0.0, 10.0))
     assert state.velocity_valid is True
@@ -242,8 +243,8 @@ def test_scenario3_constant_velocity_is_estimated_and_extrapolated(measured, sce
         PRODUCTION_PARAMS,
     )
     assert should_publish(track)
-    assert track.point == pytest.approx((21.04, 0.0, 10.0))
-    assert track.reason == "track_target_point"
+    assert track.point == pytest.approx((21.125, 0.0, 10.0))
+    assert track.reason == "track_lead_point"
     assert track.level == "NORMAL"
 
     intercept_runtime = DroneRuntime.create(PRODUCTION_PARAMS)
@@ -606,10 +607,10 @@ def test_scenario7_target_loss_0p3s_stale_sample_vs_l1(measured, scenario_chart)
     缓存样本，或目标流已经完全消失（target=None）。
 
     预期：缓存样本 age=0.30 s < max_pred_age=0.45 s，TRACK 仍在 NORMAL，
-    P1 已把位置外推到 (20.60,0,10)，再按 TRACK 步长 0.14 裁剪。目标流消失
-    时，第 1 帧 NORMAL 不发，第 2 帧进 L1；t=100.30 时 L1 用最后可用样本
-    加 CV 外推，得到同一个 (20.60,0,10)，同样按步长裁剪。
-    t_extrap_max=1.0 s 才是 L1 的上限，超过才进 L2。
+    P1 已把位置外推到 (20.60,0,10)，叠加 0.5 s 引导后按 TRACK 步长 0.225
+    裁剪到 (20.625,0,10)。目标流消失时，第 1 帧 NORMAL 不发，第 2 帧进 L1；
+    t=100.30 时 L1 用最后可用样本加 CV 外推到 (20.60,0,10)，同样按步长裁剪。
+    t_extrap_max=1.0 s 是 L1 的上限；TRACK 在 L2 的重捕获上限为 5.0 s。
     """
     buffer = TargetBuffer()
     buffer.offer(99.95, (19.9, 0.0, 10.0), 99.95)
@@ -621,7 +622,7 @@ def test_scenario7_target_loss_0p3s_stale_sample_vs_l1(measured, scenario_chart)
     assert last.velocity == pytest.approx((2.0, 0.0, 0.0))
     assert last.velocity_valid is True
 
-    # 形态一：缓存里还有样本。P1 外推到 now，P2 仍按 age<=0.5 放行。
+    # 形态一：缓存里还有样本。P1 外推到 now，P2 按 age<=0.45 放行。
     stale = buffer.predict(100.30, max_age=1.0, max_speed=15.0)
     assert stale is not None
     assert stale.age == pytest.approx(0.30)
@@ -632,7 +633,7 @@ def test_scenario7_target_loss_0p3s_stale_sample_vs_l1(measured, scenario_chart)
     scenario_chart.configure(
         headline="目标消失 0.3 s：缓存样本走 NORMAL，目标流断掉走 L1",
         subtitle="最后样本 (20,0,10)，速度 2 m/s；max_pred_age=0.45 s，"
-                 "t_extrap_max=1.0 s；两种输入外推到 (20.6,0,10)。",
+                 "t_extrap_max=1.0 s，TRACK 步长 0.225 m/帧；外推到 (20.6,0,10)。",
     )
 
     stale_runtime = DroneRuntime.create(PRODUCTION_PARAMS)
@@ -647,8 +648,8 @@ def test_scenario7_target_loss_0p3s_stale_sample_vs_l1(measured, scenario_chart)
     )
     assert should_publish(stale_result)
     assert stale_result.level == "NORMAL"
-    assert stale_result.reason == "track_target_point"
-    assert stale_result.point == pytest.approx((20.54, 0.0, 10.0))
+    assert stale_result.reason == "track_lead_point"
+    assert stale_result.point == pytest.approx((20.625, 0.0, 10.0))
     scenario_chart.add(100.30, own=(20.4, 0.0, 10.0),
                        target=stale.position, point=stale_result.point,
                        level=stale_result.level,
@@ -662,7 +663,8 @@ def test_scenario7_target_loss_0p3s_stale_sample_vs_l1(measured, scenario_chart)
     )
     assert should_publish(frame1)
     assert frame1.level == "NORMAL"
-    assert frame1.point == pytest.approx((19.94, 0.0, 10.0))
+    assert frame1.reason == "track_lead_point"
+    assert frame1.point == pytest.approx((20.025, 0.0, 10.0))
     scenario_chart.add(100.0, own=(19.8, 0.0, 10.0),
                        target=last.position, point=frame1.point,
                        level=frame1.level, reason=frame1.reason,
@@ -684,8 +686,8 @@ def test_scenario7_target_loss_0p3s_stale_sample_vs_l1(measured, scenario_chart)
     )
     assert should_publish(frame3)
     assert frame3.level == "EXTRAPOLATING"
-    assert frame3.reason == "track_target_point"
-    assert frame3.point == pytest.approx((20.04, 0.0, 10.0))
+    assert frame3.reason == "track_lead_point"
+    assert frame3.point == pytest.approx((20.125, 0.0, 10.0))
     scenario_chart.add(100.10, own=(19.9, 0.0, 10.0),
                        target=None, point=frame3.point,
                        level=frame3.level, reason=frame3.reason,
@@ -702,9 +704,9 @@ def test_scenario7_target_loss_0p3s_stale_sample_vs_l1(measured, scenario_chart)
     assert expected_l1 == pytest.approx((20.6, 0.0, 10.0))
     assert should_publish(frame4)
     assert frame4.level == "EXTRAPOLATING"
-    assert frame4.reason == "track_target_point"
-    # 输出护栏以 frame3 的 20.04 为基准再限一步 0.14，最终发 20.18。
-    assert frame4.point == pytest.approx((20.18, 0.0, 10.0))
+    assert frame4.reason == "track_lead_point"
+    # 输出护栏以 frame3 的 20.125 为基准再限一步 0.225，最终发 20.35。
+    assert frame4.point == pytest.approx((20.35, 0.0, 10.0))
     assert 100.30 - last.stamp < PRODUCTION_PARAMS.t_extrap_max
     scenario_chart.add(100.30, own=(20.4, 0.0, 10.0),
                        target=None, point=frame4.point,

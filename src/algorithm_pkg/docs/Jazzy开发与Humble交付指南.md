@@ -427,15 +427,17 @@ src/algorithm_pkg/
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `drone_ids` | `['drone_1','drone_2','drone_3']` | 必须与中枢 `swarm_config` 一致 |
-| `v_max` | 6.0 | 兜底速度，m/s |
-| `v_max_intercept` | 6.0 | INTERCEPT 速度上限，m/s |
-| `v_max_attack` | 6.0 | ATTACK 速度上限，m/s |
+| `v_max` | 4.50 | 兜底速度，m/s（`PlanParams` 代码兜底 6.0） |
+| `v_max_intercept` | 7.60 | INTERCEPT 速度上限，m/s（`PlanParams` 代码兜底 6.0） |
+| `v_max_attack` | 12.40 | ATTACK 速度上限，m/s（`PlanParams` 代码兜底 6.0） |
 | `t_go_max` | 8.0 | 最大拦截时间，s |
 | `max_age` | 1.0 | 目标最大年龄，s |
 | `target_timeout` | 0.5 | 视觉/外部源切换阈值，s |
 | `ego_timeout` | 1.0 | 己方状态超时，s |
 | `default_action` | HOVER | 未收到战术指令时的模式 |
-| `max_step` | 0.30 | 单帧最大跳变，m；0 表示不限制 |
+| `max_step` | 0.30 | 单帧最大跳变兜底，m；分档默认为 `0.225 / 0.38 / 0.62`，0 表示不限制 |
+| `track_lead_sec` | 0.5 | TRACK 可见态前向引导时间，s |
+| `track_recapture_sec` | 5.0 | TRACK 丢失后重捕获外推最大窗口，s |
 
 ---
 

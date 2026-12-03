@@ -27,7 +27,7 @@ from algorithm_pkg.algorithm_core import (
 )
 
 
-def make_state(position, velocity, valid=True):
+def make_state(position, velocity, valid=True, velocity_valid=True):
     """构造测试用目标状态。
 
     stamp/age 不参与 solve_intercept 的几何计算，固定填 1.0/0.0；
@@ -39,7 +39,7 @@ def make_state(position, velocity, valid=True):
         stamp=1.0,
         age=0.0,
         valid=valid,
-        velocity_valid=True,
+        velocity_valid=velocity_valid,
     )
 
 
@@ -852,3 +852,57 @@ def test_intercept_unknown_mode_returns_unsupported_mode(measured):
     assert result.reason == "unsupported_mode"
 
     measured(f"point=None, reason={result.reason}")
+
+
+def test_track_lead_advances_along_target_velocity_without_standoff(measured):
+    """场景：TRACK 启用前向引导（track_lead_sec=0.5），目标匀速运动。
+
+    操作：调用 solve_intercept()，mode=TRACK，track_lead_sec=0.5。
+    输入：own=(0,0,10)，target=(10,0,10)，v_t=(4,0,0)。
+    预期：输出前向引导点 (12,0,10)，reason=track_lead_point，不加 5m 环绕。
+    """
+    target = make_state((10.0, 0.0, 10.0), (4.0, 0.0, 0.0))
+    result = solve_intercept(
+        (0.0, 0.0, 10.0),
+        target,
+        4.5,
+        mode="TRACK",
+        track_lead_sec=0.5,
+    )
+
+    assert result.action == "TRACK"
+    assert result.reachable
+    assert result.reason == "track_lead_point"
+    assert result.point == pytest.approx((12.0, 0.0, 10.0))
+
+    measured(f"point={fmt_vec(result.point)}, reason={result.reason}")
+
+
+def test_track_lead_falls_back_when_single_frame_or_negative(measured):
+    """场景：单帧目标没有可靠速度时 TRACK 不外推；负的引导时长必须报错。
+
+    操作：先对 velocity_valid=False 调用 solve_intercept()，再传负 track_lead_sec。
+    预期：单帧退化到当前目标位置 (10,0,10)（reason=track_target_point）；
+          track_lead_sec=-0.5 抛 ValueError。
+    """
+    single = make_state((10.0, 0.0, 10.0), (4.0, 0.0, 0.0), velocity_valid=False)
+    result = solve_intercept(
+        (0.0, 0.0, 10.0),
+        single,
+        4.5,
+        mode="TRACK",
+        track_lead_sec=0.5,
+    )
+    assert result.reason == "track_target_point"
+    assert result.point == pytest.approx((10.0, 0.0, 10.0))
+
+    with pytest.raises(ValueError):
+        solve_intercept(
+            (0.0, 0.0, 10.0),
+            single,
+            4.5,
+            mode="TRACK",
+            track_lead_sec=-0.5,
+        )
+
+    measured(f"单帧退回={fmt_vec(result.point)}, 负引导抛 ValueError")

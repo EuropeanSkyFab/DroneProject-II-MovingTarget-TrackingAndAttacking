@@ -30,6 +30,7 @@ P2 回答“这个动作这一帧该发什么点”；P3 回答“输入已经�
 
 from __future__ import annotations
 
+from dataclasses import replace
 from math import isfinite
 from typing import Optional
 
@@ -67,6 +68,9 @@ NO_PLAN_HOLD_UNAVAILABLE = "no_plan_hold_unavailable"
 
 # 时间戳倒退帧的丢弃原因。
 DISCARDED_TIME_REVERSED = "frame_discarded_time_reversed"
+
+# TRACK 处于重捕获外推窗口内时输出的 reason。
+TRACK_RECAPTURE_REASON = "track_recapture_point"
 
 
 def _finite_vec(value: Optional[Vec3]) -> bool:
@@ -170,30 +174,31 @@ def _guard_and_wrap(
     )
 
 
-def _l1_snapshot(
+def _extrapolate_snapshot(
     target: Optional[TargetState],
     fsm: DegradeFSM,
     now: float,
-    params: PlanParams,
+    max_horizon: float,
 ) -> Optional[TargetState]:
-    """为 L1 构造一个“位置已经外推到 now”的短时快照。
+    """构造一个“位置已外推到 now”的短时目标快照。
 
     优先用当前 ``TargetState``：P1 的 ``predict_target`` 已经把位置外推到
     调用时刻，即使 ``valid=False``，位置也仍然是 now 时刻的预测值。
     只有目标完全消失（``target=None``）时，才用 FSM 里最后一次可用目标
-    再加一段 CV 外推。
+    按匀速模型外推到 now。
 
     Args:
         target: 当前目标状态；可以为 ``None``。
         fsm: 降级状态机；读取最后一次可用目标。
         now: 当前时刻，秒。
-        params: 参数对象；用 ``t_extrap_max`` 限制外推时长。
+        max_horizon: 允许的最大外推时长，秒（L1 用 ``t_extrap_max``，
+            TRACK 重捕获用 ``track_recapture_sec``）。
 
     Returns:
         可以交给 P2 ``plan()`` 的 ``TargetState``；无法构造时返回 ``None``。
         返回值的 ``age`` 置 0、``valid`` 置 True，表示“这是 P3 特意合成
-        的快照，不是新鲜的原始数据”；这样 P2 的新鲜度门限不会再把 L1
-        拒掉，但动作语义仍然由 P2 决定。
+        的快照，不是新鲜的原始数据”；这样 P2 的新鲜度门限不会再把它拒掉，
+        但动作语义仍然由 P2 决定。
     """
     if target is not None and isinstance(target, TargetState):
         position = target.position
@@ -217,7 +222,7 @@ def _l1_snapshot(
     dt = now - last.observed_at
     if not isfinite(dt) or dt < 0.0:
         dt = 0.0
-    dt = min(dt, params.t_extrap_max)
+    dt = min(dt, max_horizon)
 
     velocity = last.velocity if last.velocity is not None else (0.0, 0.0, 0.0)
     if not _finite_vec(velocity):
@@ -238,6 +243,20 @@ def _l1_snapshot(
         valid=True,
         velocity_valid=last.velocity_valid,
     )
+
+
+def _target_loss_age(
+    target: Optional[TargetState],
+    fsm: DegradeFSM,
+    now: float,
+) -> float:
+    """计算目标丢失至今的真实年龄，用于判断是否仍在 TRACK 重捕获窗口内。"""
+    if target is not None and isinstance(target, TargetState) and isfinite(target.age):
+        return max(0.0, target.age)
+    last = fsm.last_valid_target
+    if last is not None and last.stamp is not None and isfinite(last.stamp):
+        return max(0.0, now - last.stamp)
+    return float("inf")
 
 
 def _hold_point(
@@ -492,6 +511,20 @@ def plan_with_degrade(
             action, raw, own, target, fsm, params, now, prev_result,
         )
     if level is DegradeLevel.HOLDING:
+        # ? 中枢 TRACK 在视觉丢失 2.0 s 后才切到规划点直飞；
+        # ? 若规划在 1.0 s 进 L2 时就锁死己方旧位，中枢切换后会往回飞。
+        # ? 因此 TRACK 在 track_recapture_sec（默认 5.0 s）内继续外推重捕获点，
+        # ? 超出该窗口或没有历史目标时再退回保持锚点。
+        if (
+            action == "TRACK"
+            and params.track_recapture_sec > params.t_extrap_max
+            and fsm.anomaly == ANOMALY_STALE
+            and ego_status.is_fresh
+            and _target_loss_age(target, fsm, now) <= params.track_recapture_sec
+        ):
+            return _plan_track_recapture(
+                action, raw, own, target, fsm, params, now, prev_result
+            )
         return _hold_result(
             action,
             raw,
@@ -575,7 +608,7 @@ def _plan_extrapolating(
     prev_result: Optional[PlanResult],
 ) -> PlanResult:
     """L1：用 CV 外推快照继续走 P2 的动作语义。"""
-    snapshot = _l1_snapshot(target, fsm, now, params)
+    snapshot = _extrapolate_snapshot(target, fsm, now, params.t_extrap_max)
     if snapshot is None:
         # 连“最后一次可用目标”都没有，外推不出来；只能退保持点。
         return _hold_result(
@@ -624,6 +657,68 @@ def _plan_extrapolating(
         result,
         guard,
         DegradeLevel.EXTRAPOLATING,
+        ANOMALY_STALE,
+        fsm,
+    )
+
+
+def _plan_track_recapture(
+    action: str,
+    raw: str,
+    own: Optional[Vec3],
+    target: Optional[TargetState],
+    fsm: DegradeFSM,
+    params: PlanParams,
+    now: float,
+    prev_result: Optional[PlanResult],
+) -> PlanResult:
+    """TRACK 在 L2 重捕获窗口内持续输出基于最后已知速度的外推引导点。"""
+    snapshot = _extrapolate_snapshot(
+        target, fsm, now, params.track_recapture_sec
+    )
+    if snapshot is None:
+        return _hold_result(
+            action,
+            raw,
+            own,
+            prev_result,
+            fsm,
+            params,
+            now,
+            DegradeLevel.HOLDING,
+            ANOMALY_STALE,
+        )
+
+    result = base_plan(action, own, snapshot, params)
+    if result.point is None:
+        return _hold_result(
+            action,
+            raw,
+            own,
+            prev_result,
+            fsm,
+            params,
+            now,
+            DegradeLevel.HOLDING,
+            ANOMALY_STALE,
+        )
+
+    recapture = replace(result, reason=TRACK_RECAPTURE_REASON)
+    guard = apply_safety_guard(
+        recapture.point,
+        _previous_goal(fsm, prev_result),
+        action,
+        params,
+        now,
+        _last_published_stamp(fsm, prev_result),
+        target=snapshot,
+        recovering=False,
+        step_limit=fsm.recovery_step_limit(action),
+    )
+    return _guard_and_wrap(
+        recapture,
+        guard,
+        DegradeLevel.HOLDING,
         ANOMALY_STALE,
         fsm,
     )

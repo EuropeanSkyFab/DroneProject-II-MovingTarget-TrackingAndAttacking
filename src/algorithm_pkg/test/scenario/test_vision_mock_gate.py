@@ -73,7 +73,7 @@ def test_vision_mock_noise_dropout_gate(measured, scenario_chart):
         "#D9D9D9",
     )
     scenario_chart.note(
-        "参数：生产基线 v_max=4.50、分档步长 0.14/0.38/0.62、"
+        "参数：生产基线 v_max=4.50、分档步长 0.225/0.38/0.62、"
         "max_pred_age=0.45、t_extrap_max=1.0；action=TRACK。\n"
         "mock：延迟 0.3 s + 高斯噪声 σ=0.1 m + 丢帧 0.4 s；"
         "真实视觉未交付，这是假设输入。"

@@ -356,6 +356,7 @@ def solve_intercept(
     own_velocity: Optional[Vec3] = None,
     a_max: float = _CHARTER_A_MAX,
     omega_max: float = _CHARTER_OMEGA_MAX,
+    track_lead_sec: float = 0.0,
 ) -> InterceptSolution:
     """求解匀速目标的最优拦截点。
 
@@ -380,19 +381,25 @@ def solve_intercept(
         d_tail: INTERCEPT 不可达时，尾随点距目标多远，米。
         own_velocity: 己方当前速度，ENU 米/秒；``None`` 表示调用方没提供，
             此时跳过动力学判定。只有 INTERCEPT/ATTACK 用得到。
-        a_max: 己方最大水平加速度，米/秒²；代码兜底 2.0，launch 用 9.79。
+        a_max: 己方最大水平加速度，米/秒²；代码兜底 2.0，launch 用 9.79
+            （注意：略高于飞控 PX4 v1.17 实测 ax/ay 95% 持续值 9.72，若局部机动仅
+            达到 MPC_ACC_HOR=8.0，R_min 会偏乐观约 18%）。
         omega_max: 己方最大偏航角速度，弧度/秒；代码兜底 pi/2，
             launch 用 172.4°/s。
+        track_lead_sec: ``TRACK`` 可见期的前向引导时间，秒。大于 0 且目标速度
+            有效时，沿目标速度向量前推 ``v_t * track_lead_sec`` 作为重捕获预备
+            包抄点；0 表示直接输出 ``target.position``。
 
     Returns:
         InterceptSolution。point=None 表示本帧不要发布点。
 
     Raises:
         ValueError: v_max/t_go_max/a_max/omega_max 非正，
-            或 min_distance/d_tail 为负。
+            或 min_distance/d_tail/track_lead_sec 为负。
 
     Note:
-        TRACK 只返回目标预测点，不做 standoff 偏移；偏移由中枢负责。
+        TRACK 不加 5 m standoff 偏移（视觉跟飞时由中枢加环绕）；前向引导只沿
+        目标运动方向提前 ``track_lead_sec``，确保视觉丢失切到规划点时己方不掉队。
         ATTACK 不可达时返回 None，绝不退化为尾随点。
         INTERCEPT 的动力学不可达（转弯半径不够）按“不可达”处理，
         走尾随点；ATTACK 不做动力学判定，原因见模块说明与 README。
@@ -419,10 +426,34 @@ def solve_intercept(
         raise ValueError("a_max must be positive")
     if omega_max <= 0.0:
         raise ValueError("omega_max must be positive")
+    if not _finite(track_lead_sec) or track_lead_sec < 0.0:
+        raise ValueError("track_lead_sec must be non-negative")
 
     if action == "TRACK":
-        # ? 中枢的 TRACK 分支在距离小于 5 米时会自己加环绕偏移。
-        # ? 这里只给目标预测点，避免规划再叠一层 standoff 造成双重偏移。
+        # ? 中枢视觉跟飞在 5 米内自行环绕，丢失满 2 秒后直飞规划点。
+        # ? 因此 TRACK 不减 standoff；若目标在移动且配置了 track_lead_sec（默认 0.5 s），
+        # ? 则沿目标速度前向预推一小段，保证失去视觉时规划点已在目标运动前方。
+        if (
+            track_lead_sec > 0.0
+            and target.velocity_valid
+            and _norm(target.velocity) > _EPS
+        ):
+            lead_point = (
+                target.position[0] + target.velocity[0] * track_lead_sec,
+                target.position[1] + target.velocity[1] * track_lead_sec,
+                target.position[2] + target.velocity[2] * track_lead_sec,
+            )
+            if not _finite(*lead_point):
+                return InterceptSolution(
+                    action, None, False, None, "non_finite_solution"
+                )
+            return InterceptSolution(
+                action=action,
+                point=lead_point,
+                reachable=True,
+                t_go=None,
+                reason="track_lead_point",
+            )
         return InterceptSolution(
             action=action,
             point=target.position,

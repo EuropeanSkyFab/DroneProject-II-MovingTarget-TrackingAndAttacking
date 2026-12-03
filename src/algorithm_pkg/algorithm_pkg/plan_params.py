@@ -6,9 +6,12 @@
 launch 按本机实测能力配置（``x500_down_cam``）：
 ``V_cruise=4.50``（实测 5.49，保守取值）、``V_intercept=7.60``、
 ``V_attack=12.40``（与桥接 ATTACK 档一致；本机实测峰值 14.69 只作参考）、
-``a_max=9.79``、``yaw=172.4°/s``。
+``a_max=9.79``（与飞控包 PX4 v1.17 下 ``INTERCEPT`` 实测 ``ax/ay`` 第 95 百分位
+``9.72 m/s²``、瞬时峰值 ``11.50 m/s²`` 及 ``MPC_ACC_HOR_MAX=10.5`` 口径衔接；
+注意 ``9.79`` 略高于 95% 持续值 ``9.72``，若某次转弯仅用到 ``MPC_ACC_HOR=8.0``
+则会低估约 18% 最小转弯半径）、``yaw=172.4°/s``（飞控实测峰值 174.4°/s）。
 学长理论值 ``23.59 / 10.82 / 185.2`` 保留为常量只作参考，本仿真不可达。
-实测数据见 ``docs/算法测试基本方法.md`` 第 8 章。
+实测数据见 ``docs/算法测试基本方法.md`` 第 8 章与 ``flight_ctrl_pkg/README.md`` 第五节。
 """
 
 from __future__ import annotations
@@ -44,7 +47,10 @@ class PlanParams:
             launch 用 12.40（与桥接 ATTACK 档一致；本机实测峰值
             14.69 和理论 23.59 只作参考）。
         a_max: 最大水平加速度，米/秒²；代码兜底 2.0，
-            launch 用本机实测 9.79。参与 ``solve_intercept`` 的
+            launch 保持本机实测 9.79（对照飞控 PX4 v1.17 实测 ``ax/ay``
+            第 95 百分位 9.72、瞬时峰值 11.50 及 ``MPC_ACC_HOR_MAX=10.5``）。
+            注意 9.79 略高于 95% 持续值 9.72，若局部机动仅达到 ``MPC_ACC_HOR=8.0``，
+            最小转弯半径 ``R_min`` 会偏乐观约 18%。参与 ``solve_intercept`` 的
             最小转弯半径判定 ``R_min = max(v²/a_max, v/yaw_rate_max)``，
             只在 INTERCEPT 且拿到己方速度时生效。
         yaw_rate_max: 最大偏航角速度，弧度/秒；代码兜底 90°/s，
@@ -83,6 +89,13 @@ class PlanParams:
         target_min_alt: 目标输入的最低高度，米；默认 0.0（地面）。
             低于这个值按输入越界处理；目标贴地 1 米仍合法，是否抬高由
             输出护栏按模式决定。
+        track_lead_sec: ``TRACK`` 可见期的前向引导时间，秒。沿目标估计
+            速度方向适当超前包抄，防止下帧遮挡时掉队；0 表示退回纯当前
+            预测点（代码兜底 0.0，launch 与节点默认 0.5 s）。
+        track_recapture_sec: ``TRACK`` 目标丢失后的重捕获外推时长上限，秒。
+            需覆盖中枢 ``VISION_EXPIRE=2.0 s`` 切换窗口并留出主动追击裕量；
+            超时后回落到 L2 固定锚点防止越界（代码兜底 0.0，launch 与节点
+            默认 5.0 s）。
     """
 
     # ! 代码兜底仍是宪章值；launch 用本机实测口径。理论值不是本机实测。
@@ -120,6 +133,8 @@ class PlanParams:
     hold_point_source: str = "last_valid"
     ego_timeout: float = 1.0
     target_min_alt: float = 0.0
+    track_lead_sec: float = 0.0
+    track_recapture_sec: float = 0.0
 
     def max_step_for(self, action: object) -> Optional[float]:
         """返回某个动作的单帧最大位移，米。
@@ -216,6 +231,10 @@ class PlanParams:
             raise ValueError("target_min_alt must be non-negative")
         if self.target_min_alt > self.max_alt:
             raise ValueError("target_min_alt must not exceed max_alt")
+        if not isfinite(self.track_lead_sec) or self.track_lead_sec < 0.0:
+            raise ValueError("track_lead_sec must be non-negative")
+        if not isfinite(self.track_recapture_sec) or self.track_recapture_sec < 0.0:
+            raise ValueError("track_recapture_sec must be non-negative")
 
     def v_max_for(self, action: str) -> float:
         """按动作选速度上限；未知动作退回 ``v_max``。

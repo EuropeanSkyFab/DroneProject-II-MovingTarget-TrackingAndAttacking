@@ -51,8 +51,15 @@ def _run_case(delay: float, scenario_chart) -> list[dict]:
     records: list[dict] = []
 
     scenario_chart.title(f"视觉延迟门禁：{delay:.2f} s")
-    if delay > 1.0:
-        headline = f"视觉延迟 {delay:.2f} s：超过 t_extrap_max 1.0 s，进 L2 固定锚点"
+    if delay > PRODUCTION_PARAMS.track_recapture_sec:
+        headline = (
+            f"视觉延迟 {delay:.2f} s：超过重捕获上限 "
+            f"{PRODUCTION_PARAMS.track_recapture_sec:.1f} s，回落 L2 固定锚点"
+        )
+    elif delay > 1.0:
+        headline = (
+            f"视觉延迟 {delay:.2f} s：进 L2，仍在重捕获窗口内，继续发外推引导点"
+        )
     elif delay >= 0.5:
         headline = f"视觉延迟 {delay:.2f} s：超过预测门限，进 L1 继续外推，不降 L2"
     else:
@@ -69,8 +76,8 @@ def _run_case(delay: float, scenario_chart) -> list[dict]:
         "#E8E8E8",
     )
     scenario_chart.note(
-        "参数：生产基线 v_max=4.50、分档步长 0.14/0.38/0.62、"
-        "max_pred_age=0.45、t_extrap_max=1.0；action=TRACK。\n"
+        "参数：生产基线 v_max=4.50、分档步长 0.225/0.38/0.62、"
+        "max_pred_age=0.45、t_extrap_max=1.0、track_recapture=5.0；action=TRACK。\n"
         "延迟保留源头 stamp；预热 0.4 s 后才计入统计。"
     )
 
@@ -187,8 +194,9 @@ def test_vision_delay_055s_enters_l1(measured, scenario_chart):
 def test_vision_delay_150s_enters_l2(measured, scenario_chart):
     """场景：目标流固定晚 1.5 s 到达，20 Hz 跑 5 s，TRACK。
 
-    预期：超过 t_extrap_max 1.0 s，进 L2 保持；保持点不再跟目标，
-    取己方当前位置；不出现 NO_PLAN。
+    预期：超过 t_extrap_max 1.0 s，级别进入 L2（HOLDING），但仍在 TRACK
+    重捕获上限 5.0 s 内，继续沿外推引导方向发点（track_recapture_point），
+    不回退为原地死等；不出现 NO_PLAN。
     """
     records = _post_warmup(_run_case(1.5, scenario_chart))
     levels = {record["level"] for record in records}
@@ -196,11 +204,33 @@ def test_vision_delay_150s_enters_l2(measured, scenario_chart):
     assert "HOLDING" in levels
     assert "NO_PLAN" not in levels
     assert records[-1]["level"] == "HOLDING"
-    assert records[-1]["point"] == pytest.approx(OWN)
+    assert records[-1]["reason"] == "track_recapture_point"
+    assert records[-1]["point"] == pytest.approx((0.225, 0.0, 5.0))
     assert all(record["point"] is not None for record in records)
 
     measured(
         f"1.50 s 延迟：级别 {dict(Counter(r['level'] for r in records))}，"
-        f"末帧保持点 {records[-1]['point']}，距目标真值 "
-        f"{_error(records[-1]['point'], records[-1]['truth']):.2f} m"
+        f"reason={records[-1]['reason']}，末帧发点 {records[-1]['point']}"
+    )
+
+
+def test_vision_delay_550s_exceeds_recapture_holds_anchor(measured, scenario_chart):
+    """场景：目标流固定晚 5.5 s 到达，超过 TRACK 重捕获上限 5.0 s。
+
+    预期：进入 L2（HOLDING）并超出 5.0 s 重捕获上限，回落为固定锚点
+    hold_fixed_anchor，发己方位置，不出现 NO_PLAN。
+    """
+    records = _post_warmup(_run_case(5.5, scenario_chart))
+    levels = {record["level"] for record in records}
+
+    assert "HOLDING" in levels
+    assert "NO_PLAN" not in levels
+    assert records[-1]["level"] == "HOLDING"
+    assert records[-1]["reason"] == "hold_fixed_anchor"
+    assert records[-1]["point"] == pytest.approx(OWN)
+    assert all(record["point"] is not None for record in records)
+
+    measured(
+        f"5.50 s 延迟：级别 {dict(Counter(r['level'] for r in records))}，"
+        f"末帧保持点 {records[-1]['point']}，reason={records[-1]['reason']}"
     )
