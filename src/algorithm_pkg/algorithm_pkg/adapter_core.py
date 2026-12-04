@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field, replace
-from math import isfinite
+from math import hypot, isfinite
 from typing import Deque, Optional
 
 from algorithm_pkg.algorithm_core import (
@@ -38,7 +38,11 @@ from algorithm_pkg.algorithm_core import (
     predict_target,
 )
 from algorithm_pkg.degrade_fsm import DegradeFSM
-from algorithm_pkg.degrade_policy import TRACK_RECAPTURE_REASON, plan_with_degrade
+from algorithm_pkg.degrade_policy import (
+    ATTACK_PASS_THROUGH_REASON,
+    TRACK_RECAPTURE_REASON,
+    plan_with_degrade,
+)
 from algorithm_pkg.plan_params import PlanParams
 from algorithm_pkg.plan_policy import hover_in_envelope
 from algorithm_pkg.plan_types import PLAN_ACTIONS, PlanResult
@@ -223,6 +227,8 @@ class DroneRuntime:
         hover_anchor: HOVER 固定锚点，米；切出 HOVER 时清空。
         l2_anchor: L2 固定锚点，米；进入 HOLDING 时捕获。
         l3_anchor: L3 固定锚点，米；第一次补保持点时捕获，恢复后清空。
+        attack_pass_dir: ATTACK 末段近距穿出锁存方向，防越过目标瞬间 180° 翻转。
+        attack_pass_anchor: 与 ``attack_pass_dir`` 配对锁存的基准点坐标，米。
     """
 
     fsm: DegradeFSM
@@ -231,6 +237,8 @@ class DroneRuntime:
     hover_anchor: Optional[Vec3] = None
     l2_anchor: Optional[Vec3] = None
     l3_anchor: Optional[Vec3] = None
+    attack_pass_dir: Optional[tuple[float, float]] = None
+    attack_pass_anchor: Optional[Vec3] = None
 
     @classmethod
     def create(cls, params: PlanParams) -> "DroneRuntime":
@@ -467,6 +475,19 @@ def plan_drone(
     else:
         runtime.hover_anchor = None
 
+    if action_name != "ATTACK" or own is None or target is None:
+        runtime.attack_pass_dir = None
+        runtime.attack_pass_anchor = None
+    elif runtime.attack_pass_dir is not None:
+        dx_t = target.position[0] - own[0]
+        dy_t = target.position[1] - own[1]
+        h_tgt = hypot(dx_t, dy_t)
+        dot_t = dx_t * runtime.attack_pass_dir[0] + dy_t * runtime.attack_pass_dir[1]
+        if h_tgt > 5.0 and dot_t > 0.0:
+            # 目标重新跑到己方前方且拉开距离，释放锁存重新瞄准。
+            runtime.attack_pass_dir = None
+            runtime.attack_pass_anchor = None
+
     result = plan_with_degrade(
         action,
         plan_own,
@@ -477,7 +498,34 @@ def plan_drone(
         runtime.prev_result,
         ego_stamp=ego_stamp,
         ego_velocity=ego_velocity,
+        attack_pass_dir=runtime.attack_pass_dir,
+        attack_pass_anchor=runtime.attack_pass_anchor,
     )
+
+    if (
+        action_name == "ATTACK"
+        and result.reason == ATTACK_PASS_THROUGH_REASON
+        and result.point is not None
+        and own is not None
+        and target is not None
+    ):
+        h_tgt = hypot(target.position[0] - own[0], target.position[1] - own[1])
+        if runtime.attack_pass_dir is None and h_tgt <= 3.0:
+            rx = result.point[0] - own[0]
+            ry = result.point[1] - own[1]
+            rz = result.point[2] - own[2]
+            rlen = hypot(rx, ry, rz)
+            if rlen > 1e-6:
+                ux, uy, uz = rx / rlen, ry / rlen, rz / rlen
+                runtime.attack_pass_dir = (ux, uy, uz)
+                runtime.attack_pass_anchor = (
+                    result.point[0] - ux * params.attack_pass_lead,
+                    result.point[1] - uy * params.attack_pass_lead,
+                    result.point[2] - uz * params.attack_pass_lead,
+                )
+    else:
+        runtime.attack_pass_dir = None
+        runtime.attack_pass_anchor = None
 
     # ! L2 默认进入 HOLDING 时捕获己方固定锚点，目标恢复后清空；
     # ! 但 TRACK 在重捕获窗口内输出的是外推重捕获引导点，此时不捕获锚点，

@@ -2,9 +2,9 @@
 
 调用顺序故意固定，目的是让错误原因可复现：
 
-1. 归一化动作；未知动作直接拒绝；
-2. HOVER 发适配层保存的固定锚点；TAKEOFF/RETURN 由中枢负责；
-   RESUME_PATROL 在节点层保持原模式；
+1. 归一化动作；已废弃或未知动作直接拒绝；
+2. HOVER 发适配层保存的固定锚点；TAKEOFF/RETURN/PATROL 由中枢负责，
+   规划停止发点；RESUME_PATROL 已废弃并拒绝（提示改用 PATROL）；
 3. 检查目标是否存在、是否有效、是否太旧；
 4. 检查己方位置是否有效；
 5. INTERCEPT/ATTACK 还要求目标速度有效；
@@ -16,7 +16,7 @@ P2 不发布、不打日志、不生成 ``stamp``。这些是 ROS 适配层的�
 
 from __future__ import annotations
 
-from math import isfinite
+from math import hypot, isfinite
 from typing import Optional
 
 from algorithm_pkg.algorithm_core import (
@@ -30,6 +30,7 @@ from algorithm_pkg.plan_types import (
     ALL_ACTIONS,
     CENTER_ACTIONS,
     DEFERRED_ACTIONS,
+    DEPRECATED_ACTIONS,
     PlanResult,
 )
 
@@ -76,6 +77,8 @@ def plan(
     params: Optional[PlanParams] = None,
     *,
     own_velocity: Optional[Vec3] = None,
+    attack_pass_dir: Optional[tuple[float, float]] = None,
+    attack_pass_anchor: Optional[Vec3] = None,
 ) -> PlanResult:
     """根据战术动作生成一帧规划结果。
 
@@ -101,11 +104,13 @@ def plan(
     raw = str(raw_action)
     action = raw.strip().upper()
 
-    # 1. 未知动作：不要猜，直接拒绝。
+    # 1. 已废弃动作 / 未知动作：不要猜，直接拒绝。
+    if action in DEPRECATED_ACTIONS:
+        return _no_plan(action, raw, "resume_patrol_deprecated")
     if action not in ALL_ACTIONS:
         return _no_plan(action, raw, "unknown_action")
 
-    # 2. 中枢自己生成坐标的动作：规划节点不参与。
+    # 2. 中枢自己生成坐标的动作：规划节点不参与（停止发布）。
     #    HOVER 例外：适配层把固定锚点当作 own 传进来，这里只检查包线。
     #    锚点的保存和清除在 adapter_core，P2 保持纯函数。
     if action == "HOVER":
@@ -127,9 +132,9 @@ def plan(
     if action in CENTER_ACTIONS:
         return _no_plan(action, raw, f"{action.lower()}_center_generated")
 
-    # 3. 接口里有名字，但当前没有行为定义。
+    # 3. 接口里有占位，但当前没有行为定义。
     if action in DEFERRED_ACTIONS:
-        return _no_plan(action, raw, "resume_patrol_unspecified")
+        return _no_plan(action, raw, "deferred_action_unspecified")
 
     # 4. 目标不存在 / 已过期 / 比 P2 允许的年龄更老。
     if target is None:
@@ -144,8 +149,19 @@ def plan(
         return _no_plan(action, raw, "own_invalid")
 
     # 6. 单帧目标的速度是“按 0 处理”，不是真的静止。
-    #    TRACK 只需要位置，可以继续；INTERCEPT/ATTACK 不允许。
-    if action in ("INTERCEPT", "ATTACK") and not target.velocity_valid:
+    #    TRACK 只需要位置，可以继续；ATTACK 在末段穿越窗口内按位置直穿，
+    #    也可以继续；其余 INTERCEPT/ATTACK 远段不允许。
+    in_attack_pass = (
+        action == "ATTACK"
+        and params.attack_pass_distance > 0.0
+        and hypot(target.position[0] - own[0], target.position[1] - own[1])
+        <= params.attack_pass_distance
+    )
+    if (
+        action in ("INTERCEPT", "ATTACK")
+        and not target.velocity_valid
+        and not in_attack_pass
+    ):
         return _no_plan(action, raw, "velocity_unavailable")
 
     # 7. 交给 P1 算几何点；v_max 按动作选。
@@ -163,6 +179,10 @@ def plan(
         a_max=params.a_max,
         omega_max=params.yaw_rate_max,
         track_lead_sec=params.track_lead_sec,
+        attack_pass_distance=params.attack_pass_distance,
+        attack_pass_lead=params.attack_pass_lead,
+        attack_pass_dir=attack_pass_dir,
+        attack_pass_anchor=attack_pass_anchor,
     )
     if solution.point is None:
         # ATTACK 无解时这里就是 None；不会伪造尾随点。
@@ -175,16 +195,20 @@ def plan(
             reason=solution.reason,
         )
 
-    # 8. 安全边界；裁剪后可能又超出 max_step，apply_constraints 会二次裁剪。
+    # 8. 安全边界：ATTACK 不再在 P2 里先把点裁回 own + 0.62 m，
+    #    以免低速靶下桥接位置误差不足（仅 ~2 m/s）达不到 >= 8 m/s；此处只保留
+    #    XY 演习区与高度 [min_alt, max_alt] 边界保护（真机平滑由桥接侧承担）。
+    constraint_own = None if action == "ATTACK" else own
+    constraint_step = None if action == "ATTACK" else params.max_step_for(action)
     point = apply_constraints(
         solution.point,
         action,
-        own=own,
+        own=constraint_own,
         min_alt=params.min_alt,
         safe_alt=params.safe_alt,
         max_alt=params.max_alt,
         max_xy=params.max_xy,
-        max_step=params.max_step_for(action),
+        max_step=constraint_step,
     )
     if point is None:
         return PlanResult(

@@ -42,6 +42,7 @@ from algorithm_pkg.plan_types import (
     ALL_ACTIONS,
     CENTER_ACTIONS,
     DEFERRED_ACTIONS,
+    DEPRECATED_ACTIONS,
     PlanResult,
 )
 from algorithm_pkg.safety_guard import GuardResult, apply_safety_guard
@@ -71,6 +72,9 @@ DISCARDED_TIME_REVERSED = "frame_discarded_time_reversed"
 
 # TRACK 处于重捕获外推窗口内时输出的 reason。
 TRACK_RECAPTURE_REASON = "track_recapture_point"
+
+# ATTACK 处于末段水平穿越窗口内时输出的 reason；护栏识别后放开 0.5 m 最小距离与步长限制。
+ATTACK_PASS_THROUGH_REASON = "attack_pass_through"
 
 
 def _finite_vec(value: Optional[Vec3]) -> bool:
@@ -397,6 +401,8 @@ def plan_with_degrade(
     ego_stamp: Optional[float] = None,
     ego_status: Optional[EgoStatus] = None,
     ego_velocity: Optional[Vec3] = None,
+    attack_pass_dir: Optional[tuple[float, float]] = None,
+    attack_pass_anchor: Optional[Vec3] = None,
 ) -> PlanResult:
     """在 P2 ``plan()`` 外面加一层异常降级与安全护栏。
 
@@ -423,8 +429,9 @@ def plan_with_degrade(
         ``PlanResult``。``point is None`` 时本帧不要发布。
 
     Note:
-        - 未知动作返回 L3 + ``unknown_action``，不改 FSM 状态。
-        - TAKEOFF/HOVER/RETURN/RESUME_PATROL 是中枢动作，原样透传 P2
+        - 已废弃动作（如 ``RESUME_PATROL``）与未知动作一样返回 L3 +
+          ``CMD_INVALID``，不改 FSM 状态。
+        - TAKEOFF/HOVER/RETURN/PATROL 是中枢动作，原样透传 P2
           结果，不驱动降级状态机。
         - 时间戳倒退帧返回 ``frame_discarded_time_reversed``，级别不变。
     """
@@ -433,7 +440,15 @@ def plan_with_degrade(
     raw = str(raw_action)
     action = raw.strip().upper()
 
-    # 1. 未知动作：和 P2 一样不猜，但 P3 把级别明确标成 L3。
+    # 1. 已废弃动作 / 未知动作：和 P2 一样拒绝，但 P3 把级别明确标成 L3。
+    if action in DEPRECATED_ACTIONS:
+        return _no_plan_result(
+            action,
+            raw,
+            "resume_patrol_deprecated",
+            DegradeLevel.NO_PLAN,
+            ANOMALY_CMD_INVALID,
+        )
     if action not in ALL_ACTIONS:
         return _no_plan_result(
             action,
@@ -502,13 +517,14 @@ def plan_with_degrade(
     if level is DegradeLevel.NORMAL:
         return _plan_normal(
             action, raw, own, target, target_status, fsm, params, now,
-            prev_result, ego_velocity,
+            prev_result, ego_velocity, attack_pass_dir, attack_pass_anchor,
         )
     if level is DegradeLevel.EXTRAPOLATING:
         # ! L1 不传 ego_velocity：目标已被外推，再用转弯半径判一次会
         # ! 把本可外推的点判成尾随点，属于降级期行为突变。
         return _plan_extrapolating(
             action, raw, own, target, fsm, params, now, prev_result,
+            attack_pass_dir, attack_pass_anchor,
         )
     if level is DegradeLevel.HOLDING:
         # ? 中枢 TRACK 在视觉丢失 2.0 s 后才切到规划点直飞；
@@ -557,10 +573,20 @@ def _plan_normal(
     now: float,
     prev_result: Optional[PlanResult],
     ego_velocity: Optional[Vec3] = None,
+    attack_pass_dir: Optional[tuple[float, float]] = None,
+    attack_pass_anchor: Optional[Vec3] = None,
 ) -> PlanResult:
     """NORMAL：调用 P2，再收一次护栏。"""
     # ! ego_velocity 只在 NORMAL 传：这是唯一“用新鲜目标正经算点”的级别。
-    result = base_plan(action, own, target, params, own_velocity=ego_velocity)
+    result = base_plan(
+        action,
+        own,
+        target,
+        params,
+        own_velocity=ego_velocity,
+        attack_pass_dir=attack_pass_dir,
+        attack_pass_anchor=attack_pass_anchor,
+    )
 
     if result.point is None:
         # P2 自己决定不发点时，P3 不伪造点；级别仍为 NORMAL，但把
@@ -577,6 +603,7 @@ def _plan_normal(
             anomaly=target_status.anomaly,
         )
 
+    is_pass_through = result.reason == ATTACK_PASS_THROUGH_REASON
     guard = apply_safety_guard(
         result.point,
         _previous_goal(fsm, prev_result),
@@ -587,6 +614,8 @@ def _plan_normal(
         target=target,
         recovering=False,
         step_limit=fsm.recovery_step_limit(action),
+        enforce_step_limit=not is_pass_through,
+        enforce_min_distance=not is_pass_through,
     )
     return _guard_and_wrap(
         result,
@@ -606,6 +635,8 @@ def _plan_extrapolating(
     params: PlanParams,
     now: float,
     prev_result: Optional[PlanResult],
+    attack_pass_dir: Optional[tuple[float, float]] = None,
+    attack_pass_anchor: Optional[Vec3] = None,
 ) -> PlanResult:
     """L1：用 CV 外推快照继续走 P2 的动作语义。"""
     snapshot = _extrapolate_snapshot(target, fsm, now, params.t_extrap_max)
@@ -624,7 +655,14 @@ def _plan_extrapolating(
             reason="hold_fallback_no_extrapolation",
         )
 
-    result = base_plan(action, own, snapshot, params)
+    result = base_plan(
+        action,
+        own,
+        snapshot,
+        params,
+        attack_pass_dir=attack_pass_dir,
+        attack_pass_anchor=attack_pass_anchor,
+    )
 
     if result.point is None:
         # ! ATTACK 在 L1 解不出拦截点时，绝不能退化成尾随点；
@@ -642,6 +680,7 @@ def _plan_extrapolating(
             reason=f"hold_fallback_{result.reason}",
         )
 
+    is_pass_through = result.reason == ATTACK_PASS_THROUGH_REASON
     guard = apply_safety_guard(
         result.point,
         _previous_goal(fsm, prev_result),
@@ -652,6 +691,8 @@ def _plan_extrapolating(
         target=snapshot,
         recovering=False,
         step_limit=fsm.recovery_step_limit(action),
+        enforce_step_limit=not is_pass_through,
+        enforce_min_distance=not is_pass_through,
     )
     return _guard_and_wrap(
         result,

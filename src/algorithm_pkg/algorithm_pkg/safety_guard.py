@@ -36,9 +36,9 @@ _EPS = 1e-9
 # 时间戳被时钟抖动卡住时，往前推的最小步长，单位秒。
 _STAMP_STEP = 1e-6
 
-# 最小距离检查只对“要撞上去”的动作生效；TRACK 按 P2 契约只发目标点，
-# 近距离环绕由中枢做，不能在这里把 TRACK 点拒掉。
-_MIN_DISTANCE_ACTIONS = ("INTERCEPT", "ATTACK")
+# 最小距离检查只对“贴近/拦截但不撞上去”的 INTERCEPT 生效；
+# TRACK 近距环绕由中枢负责，ATTACK 改为物理撞击（穿入 0.5 m 内完全放开）。
+_MIN_DISTANCE_ACTIONS = ("INTERCEPT",)
 
 
 @dataclass(frozen=True)
@@ -124,6 +124,8 @@ def apply_safety_guard(
     *,
     recovering: bool = False,
     step_limit: Optional[float] = None,
+    enforce_step_limit: bool = True,
+    enforce_min_distance: bool = True,
 ) -> GuardResult:
     """按固定顺序裁剪一帧规划点。
 
@@ -209,7 +211,12 @@ def apply_safety_guard(
     else:
         limit = params.max_step_for(action)
 
-    if p_prev is not None and _finite_vec(p_prev) and limit is not None:
+    if (
+        enforce_step_limit
+        and p_prev is not None
+        and _finite_vec(p_prev)
+        and limit is not None
+    ):
         delta = (
             point[0] - p_prev[0],
             point[1] - p_prev[1],
@@ -238,10 +245,12 @@ def apply_safety_guard(
                 clipped = True
             point = bounded
 
-    # 5. 与目标最小距离检查：只对 INTERCEPT/ATTACK 生效。
+    # 5. 与目标最小距离检查：只对 INTERCEPT/ATTACK 生效；ATTACK 穿越分支
+    #    显式传入 enforce_min_distance=False 放开，允许穿入 0.5 m 内。
     target_position = _target_position(target)
     if (
-        target_position is not None
+        enforce_min_distance
+        and target_position is not None
         and _finite_vec(target_position)
         and action in _MIN_DISTANCE_ACTIONS
     ):

@@ -560,3 +560,29 @@ def test_cmd_requires_known_action_enum(measured):
         f"code={status.code.value}, action={status.action}, "
         f"reason={status.reason}"
     )
+
+
+def test_patrol_accepted_and_resume_patrol_deprecated(measured):
+    """场景：PATROL 为合法枚举，原 RESUME_PATROL 已废弃。
+
+    操作：分别调用 validate_cmd() 校验 PATROL 与 RESUME_PATROL。
+    输入：大小写/空格混排的 PATROL 与 RESUME_PATROL 指令 JSON。
+    预期：PATROL 返回 FRESH + cmd_ok；RESUME_PATROL 返回 INVALID +
+          cmd_deprecated_action 并触发 ANOMALY_CMD_INVALID。
+    """
+    patrol = validate_cmd('{"drone_id":"drone_1","action":" patrol "}')
+    deprecated = validate_cmd('{"drone_id":"drone_1","action":"RESUME_PATROL"}')
+
+    assert patrol.code is CmdCode.FRESH
+    assert patrol.action == "PATROL"
+    assert patrol.reason == "cmd_ok"
+
+    assert deprecated.code is CmdCode.INVALID
+    assert deprecated.action == "RESUME_PATROL"
+    assert deprecated.reason == "cmd_deprecated_action"
+    assert command_anomaly(deprecated) == ANOMALY_CMD_INVALID
+
+    measured(
+        f"PATROL=({patrol.code.value}, {patrol.reason}); "
+        f"RESUME_PATROL=({deprecated.code.value}, {deprecated.reason})"
+    )

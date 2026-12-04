@@ -48,8 +48,8 @@ def _step_toward(own, point, limit: float):
 def test_multiframe_dual_primary_attack_secondary_hold(measured, dual_chart):
     """场景：目标 (20,0,10)；主攻机 (0,0,5) 用 ATTACK，警戒机 (40,0,5) HOVER 4 s。
 
-    预期：主攻压到 1 m 内（安全护栏在 0.5 m 边界前停）；警戒机位置不变；两机始终分开；
-    两机初始到目标距离相同，但只让主攻进入目标区。
+    预期：主攻在 20 m 内触发末段穿越点并直接穿入目标 0.5 m 内通过；警戒机位置不变；
+    两机始终分开；两机初始到目标距离相同，但只让主攻进入目标区。
     """
     buffer = TargetBuffer()
     primary_runtime = DroneRuntime.create(PRODUCTION_PARAMS)
@@ -57,6 +57,7 @@ def test_multiframe_dual_primary_attack_secondary_hold(measured, dual_chart):
     primary = PRIMARY_START
     secondary = SECONDARY_START
     primary_min = _distance(primary, TARGET)
+    primary_max_x = primary[0]
     separation_min = _distance(primary, secondary)
     primary_end = primary
     secondary_end = secondary
@@ -106,6 +107,7 @@ def test_multiframe_dual_primary_attack_secondary_hold(measured, dual_chart):
         )
 
         primary_min = min(primary_min, _distance(primary, TARGET))
+        primary_max_x = max(primary_max_x, primary[0])
         separation_min = min(separation_min, _distance(primary, secondary))
         primary_end = primary
         secondary_end = secondary
@@ -121,7 +123,9 @@ def test_multiframe_dual_primary_attack_secondary_hold(measured, dual_chart):
     primary_dist = _distance(primary_end, TARGET)
     secondary_dist = _distance(secondary_end, TARGET)
     separation = _distance(primary_end, secondary_end)
-    assert primary_min <= 1.0
+    assert primary_min < 0.5
+    assert primary_max_x > TARGET[0]
+    assert primary_end[0] > TARGET[0] + 5.0
     assert secondary_dist == pytest.approx(initial_secondary, abs=1e-6)
     assert separation_min > 6.0
     assert separation > 6.0

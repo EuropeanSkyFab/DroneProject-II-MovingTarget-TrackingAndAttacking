@@ -7,7 +7,8 @@ P1 假设：
 - 己方在拦截点方向上的速度上限是 v_max；可选传入己方当前速度，
   此时用最大加速度 a_max 与最大偏航角速度 omega_max 做一次动力学
   可达性判定（转弯半径）。不传速度时不做判定。
-  判定只对 INTERCEPT 生效；ATTACK 的末段语义尚未定案，不在此改变。
+  判定只对 INTERCEPT 生效；ATTACK 末段在水平 ``attack_pass_distance`` 内
+  改为水平穿越点（物理撞击），且暂不做动力学判定。
 - 位置、速度都使用右手 ENU 坐标系，单位米 / 米每秒。
 
 动力学判定的口径（规范见《课题二内部接口规范》§4）：
@@ -20,7 +21,7 @@ P1 假设：
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import acos, isfinite, pi, sin, sqrt
+from math import acos, hypot, isfinite, pi, sin, sqrt
 from typing import Optional, Sequence
 
 Vec3 = tuple[float, float, float]
@@ -31,6 +32,9 @@ _EPS = 1e-9
 # 这个阈值同时用作 R_min 计算的速度下限：低速时 R_min→0，
 # 强行判定会把所有转弯都放过，不如显式跳过。
 _MIN_TURN_SPEED = 0.5
+
+# ATTACK 末段触发穿出方向锁存的近距阈值，单位米。
+_ATTACK_LATCH_DISTANCE = 3.0
 
 # 代码兜底的动力学参数（宪章值）。launch 会传实测值覆盖。
 _CHARTER_A_MAX = 2.0
@@ -344,6 +348,125 @@ def predict_target(
     )
 
 
+def _solve_intercept_roots(
+    own: Vec3,
+    target: TargetState,
+    v_max: float,
+    t_go_max: float,
+) -> list[float]:
+    """求拦截二次方程在 ``(0, t_go_max]`` 内的正根列表（升序）。"""
+    delta_pos = (
+        target.position[0] - own[0],
+        target.position[1] - own[1],
+        target.position[2] - own[2],
+    )
+    vx, vy, vz = target.velocity
+    a = vx * vx + vy * vy + vz * vz - v_max * v_max
+    b = 2.0 * _dot(delta_pos, target.velocity)
+    c = _dot(delta_pos, delta_pos)
+
+    candidates: list[float] = []
+    # ! A≈0：目标速度和己方极限速度相同，二次方程退化成一次方程，单独分支防除零。
+    if abs(a) <= _EPS:
+        if abs(b) > _EPS:
+            t_linear = -c / b
+            if _EPS < t_linear <= t_go_max + _EPS:
+                candidates.append(t_linear)
+    else:
+        discriminant = b * b - 4.0 * a * c
+        # ? 判别式在 0 附近会被浮点误差算成 -1e-16，用 -_EPS 避免相切误拒。
+        if discriminant >= -_EPS:
+            discriminant = max(0.0, discriminant)
+            root = sqrt(discriminant)
+            for t_root in (
+                (-b - root) / (2.0 * a),
+                (-b + root) / (2.0 * a),
+            ):
+                if _finite(t_root) and _EPS < t_root <= t_go_max + _EPS:
+                    candidates.append(t_root)
+    return sorted(candidates)
+
+
+def _attack_pass_through_point(
+    own: Vec3,
+    target: TargetState,
+    v_max: float,
+    t_go_max: float,
+    own_velocity: Optional[Vec3],
+    lead_distance: float,
+    pass_dir: Optional[tuple[float, ...]] = None,
+    pass_anchor: Optional[Vec3] = None,
+) -> Vec3:
+    """计算 ATTACK 末段三维穿越点。
+
+    1. 若目标速度有效且拦截方程有解，先算未来交会位置 ``P_hit`` 作为穿越基准
+       （消除 20 m 切纯当前位置在高速横穿下丢提前量脱靶的问题）；否则退回
+       ``target.position``（兼容静止或单帧目标）。
+    2. 只要己方与基准点水平不重合，就沿三维射线 ``own -> base_point`` 延长
+       ``lead_distance``（而非强行锁死 ``z = base_point.z``），避免存在高度差
+       爬升/俯冲穿飞时因斜率变缓从目标下方/上方偏离。
+    3. 若调用方传入已锁存的穿出方向 ``pass_dir``，且已进入近距或已越过目标，
+       直接沿锁存方向单向穿出，避免刚越过目标时 180° 倒翻造成锯齿拉扯。
+    """
+    base_point = target.position
+    if target.velocity_valid:
+        roots = _solve_intercept_roots(own, target, v_max, t_go_max)
+        if roots:
+            t_go = roots[0]
+            candidate = (
+                target.position[0] + target.velocity[0] * t_go,
+                target.position[1] + target.velocity[1] * t_go,
+                target.position[2] + target.velocity[2] * t_go,
+            )
+            if _finite(*candidate):
+                base_point = candidate
+
+    horiz_target = hypot(target.position[0] - own[0], target.position[1] - own[1])
+    if pass_dir is not None:
+        pdx, pdy = pass_dir[0], pass_dir[1]
+        pdz = pass_dir[2] if len(pass_dir) >= 3 else 0.0
+        dx_base = base_point[0] - own[0]
+        dy_base = base_point[1] - own[1]
+        if (
+            horiz_target <= _ATTACK_LATCH_DISTANCE
+            or (dx_base * pdx + dy_base * pdy) <= 0.0
+        ):
+            ref = pass_anchor if pass_anchor is not None else base_point
+            return (
+                ref[0] + pdx * lead_distance,
+                ref[1] + pdy * lead_distance,
+                ref[2] + pdz * lead_distance,
+            )
+
+    dx = base_point[0] - own[0]
+    dy = base_point[1] - own[1]
+    dz = base_point[2] - own[2]
+    horiz = hypot(dx, dy)
+    if horiz > _EPS:
+        dist3 = hypot(dx, dy, dz)
+        ux, uy, uz = dx / dist3, dy / dist3, dz / dist3
+    else:
+        # 水平完全重合或正上方时退回己方水平速度方向 -> 目标水平速度方向 -> +x，避免除零。
+        ux, uy, uz = 1.0, 0.0, 0.0
+        if own_velocity is not None:
+            own_h = hypot(own_velocity[0], own_velocity[1])
+            if own_h > _EPS:
+                ux, uy = own_velocity[0] / own_h, own_velocity[1] / own_h
+            elif target.velocity_valid:
+                tgt_h = hypot(target.velocity[0], target.velocity[1])
+                if tgt_h > _EPS:
+                    ux, uy = target.velocity[0] / tgt_h, target.velocity[1] / tgt_h
+        elif target.velocity_valid:
+            tgt_h = hypot(target.velocity[0], target.velocity[1])
+            if tgt_h > _EPS:
+                ux, uy = target.velocity[0] / tgt_h, target.velocity[1] / tgt_h
+    return (
+        base_point[0] + ux * lead_distance,
+        base_point[1] + uy * lead_distance,
+        base_point[2] + uz * lead_distance,
+    )
+
+
 def solve_intercept(
     own: Vec3,
     target: Optional[TargetState],
@@ -357,6 +480,10 @@ def solve_intercept(
     a_max: float = _CHARTER_A_MAX,
     omega_max: float = _CHARTER_OMEGA_MAX,
     track_lead_sec: float = 0.0,
+    attack_pass_distance: float = 0.0,
+    attack_pass_lead: float = 0.0,
+    attack_pass_dir: Optional[tuple[float, float]] = None,
+    attack_pass_anchor: Optional[Vec3] = None,
 ) -> InterceptSolution:
     """求解匀速目标的最优拦截点。
 
@@ -389,13 +516,16 @@ def solve_intercept(
         track_lead_sec: ``TRACK`` 可见期的前向引导时间，秒。大于 0 且目标速度
             有效时，沿目标速度向量前推 ``v_t * track_lead_sec`` 作为重捕获预备
             包抄点；0 表示直接输出 ``target.position``。
+        attack_pass_distance: ``ATTACK`` 末段启用水平穿越点的水平距离阈值，米；
+            0 表示关闭末段穿越分支。
+        attack_pass_lead: ``ATTACK`` 末段穿越点向目标后方延伸的距离 ``L``，米。
 
     Returns:
         InterceptSolution。point=None 表示本帧不要发布点。
 
     Raises:
         ValueError: v_max/t_go_max/a_max/omega_max 非正，
-            或 min_distance/d_tail/track_lead_sec 为负。
+            或 min_distance/d_tail/track_lead_sec/attack_pass_* 为负。
 
     Note:
         TRACK 不加 5 m standoff 偏移（视觉跟飞时由中枢加环绕）；前向引导只沿
@@ -428,6 +558,10 @@ def solve_intercept(
         raise ValueError("omega_max must be positive")
     if not _finite(track_lead_sec) or track_lead_sec < 0.0:
         raise ValueError("track_lead_sec must be non-negative")
+    if not _finite(attack_pass_distance) or attack_pass_distance < 0.0:
+        raise ValueError("attack_pass_distance must be non-negative")
+    if not _finite(attack_pass_lead) or attack_pass_lead < 0.0:
+        raise ValueError("attack_pass_lead must be non-negative")
 
     if action == "TRACK":
         # ? 中枢视觉跟飞在 5 米内自行环绕，丢失满 2 秒后直飞规划点。
@@ -462,6 +596,36 @@ def solve_intercept(
             reason="track_target_point",
         )
 
+    if (
+        action == "ATTACK"
+        and attack_pass_distance > 0.0
+        and hypot(target.position[0] - own[0], target.position[1] - own[1])
+        <= attack_pass_distance
+    ):
+        # ? ATTACK 末段按物理撞击定义执行水平穿越：跳过 min_distance (0.5 m)
+        # ? 拒发检查，保证近距穿入 0.5 m 内仍持续把点放在目标后方 L 米处。
+        pass_point = _attack_pass_through_point(
+            own,
+            target,
+            v_max,
+            t_go_max,
+            own_velocity,
+            attack_pass_lead,
+            pass_dir=attack_pass_dir,
+            pass_anchor=attack_pass_anchor,
+        )
+        if not _finite(*pass_point):
+            return InterceptSolution(
+                action, None, False, None, "non_finite_solution"
+            )
+        return InterceptSolution(
+            action=action,
+            point=pass_point,
+            reachable=True,
+            t_go=None,
+            reason="attack_pass_through",
+        )
+
     delta_pos = (
         target.position[0] - own[0],
         target.position[1] - own[1],
@@ -473,39 +637,9 @@ def solve_intercept(
     if distance <= min_distance:
         return InterceptSolution(action, None, False, None, "target_too_close")
 
-    vx, vy, vz = target.velocity
-    a = vx * vx + vy * vy + vz * vz - v_max * v_max
-    b = 2.0 * _dot(delta_pos, target.velocity)
-    c = _dot(delta_pos, delta_pos)
+    ordered = _solve_intercept_roots(own, target, v_max, t_go_max)
 
-    candidates: list[float] = []
-
-    # ! A≈0：目标速度和己方极限速度相同，二次方程退化成一次方程。
-    # ! 直接除以 A 会除零，必须单独分支。
-    if abs(a) <= _EPS:
-        if abs(b) > _EPS:
-            t_linear = -c / b
-            if _EPS < t_linear <= t_go_max + _EPS:
-                candidates.append(t_linear)
-    else:
-        discriminant = b * b - 4.0 * a * c
-
-        # ? 判别式在 0 附近会被浮点误差算成 -1e-16。
-        # ? 用 -_EPS 容差，避免把“刚好相切”误判成不可达。
-        if discriminant >= -_EPS:
-            discriminant = max(0.0, discriminant)
-            root = sqrt(discriminant)
-            for t_root in (
-                (-b - root) / (2.0 * a),
-                (-b + root) / (2.0 * a),
-            ):
-                if _finite(t_root) and _EPS < t_root <= t_go_max + _EPS:
-                    candidates.append(t_root)
-
-    if candidates:
-        # 只保留 (0, t_go_max] 内的正根，按时间从早到晚排。
-        ordered = sorted(candidates)
-
+    if ordered:
         # 没给己方速度，或动作不是 INTERCEPT 时，不判动力学，取最早根。
         if action != "INTERCEPT" or own_velocity is None:
             t_go = ordered[0]

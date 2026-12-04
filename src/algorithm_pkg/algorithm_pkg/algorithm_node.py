@@ -44,6 +44,8 @@ ROS 参数（launch 里的默认值）：
 ``max_step_attack``                   0.62       ATTACK 单帧最大跳变，m
 ``track_lead_sec``                    0.5        TRACK 可见期前向引导时间，s
 ``track_recapture_sec``               5.0        TRACK 丢失重捕获外推上限，s
+``attack_pass_distance``              20.0       ATTACK 末段穿越点启用水平距离，m
+``attack_pass_lead``                  10.0       ATTACK 末段穿越点延伸距离 L，m
 ``target_timeout``                    0.5        视觉/外部源切换阈值，s
 ``vision_use_covariance``             true       是否订阅带协方差的视觉话题
 ``vision_cov_topic``                  cov 话题   带协方差视觉话题名
@@ -91,7 +93,11 @@ from algorithm_pkg.adapter_core import (
     should_publish,
 )
 from algorithm_pkg.plan_params import PlanParams
-from algorithm_pkg.plan_types import PLAN_ACTIONS, mode_after_command
+from algorithm_pkg.plan_types import (
+    DEPRECATED_REPLACEMENTS,
+    PLAN_ACTIONS,
+    mode_after_command,
+)
 from algorithm_pkg.validators import CmdCode, validate_cmd
 from algorithm_pkg.vision_gate import legacy_vision_allowed, validate_vision_sample
 
@@ -247,6 +253,12 @@ class AlgorithmNode(Node):
             ),
             track_recapture_sec=float(
                 self.declare_parameter("track_recapture_sec", 5.0).value
+            ),
+            attack_pass_distance=float(
+                self.declare_parameter("attack_pass_distance", 20.0).value
+            ),
+            attack_pass_lead=float(
+                self.declare_parameter("attack_pass_lead", 10.0).value
             ),
         )
 
@@ -433,13 +445,24 @@ class AlgorithmNode(Node):
         return velocity
 
     def _on_strategy(self, msg: String) -> None:
-        """接收课题三战术指令；非法 JSON/动作一律拒绝，不改当前模式。"""
+        """接收课题三战术指令；非法 JSON/未知或已废弃动作一律拒绝，不改当前模式。"""
         status = validate_cmd(msg.data)
         if status.code is not CmdCode.FRESH:
-            self.get_logger().warn(
-                f"忽略非法指令：{status.reason}",
-                throttle_duration_sec=2.0,
-            )
+            replacement = DEPRECATED_REPLACEMENTS.get(status.action)
+            if (
+                status.reason == "cmd_deprecated_action"
+                and replacement is not None
+            ):
+                self.get_logger().warn(
+                    f"拒绝执行 {status.drone_id} 的 {status.action}（已废弃），"
+                    f"请改用 {replacement}",
+                    throttle_duration_sec=2.0,
+                )
+            else:
+                self.get_logger().warn(
+                    f"忽略非法指令：{status.reason}",
+                    throttle_duration_sec=2.0,
+                )
             return
 
         drone_id = status.drone_id
@@ -454,7 +477,7 @@ class AlgorithmNode(Node):
         new_mode = mode_after_command(previous, status.action)
         if new_mode == previous and status.action != new_mode:
             self.get_logger().warn(
-                f"{drone_id} 收到 {status.action}（预留态，暂无实现），"
+                f"{drone_id} 收到 {status.action}（未定动作，暂无实现），"
                 f"保持当前模式 {previous}",
                 throttle_duration_sec=2.0,
             )
@@ -504,7 +527,7 @@ class AlgorithmNode(Node):
                 ego_velocity=snapshot.velocity if snapshot is not None else None,
             )
 
-            # ! 中枢动作（TAKEOFF/HOVER/RETURN/RESUME_PATROL）由 P3 透传，
+            # ! 中枢动作（TAKEOFF/HOVER/RETURN/PATROL）由 P3 透传，
             # ! 不驱动 FSM；它们的 level 固定 NORMAL，不能拿来做级别变化
             # ! 日志，否则会误报“HOLDING->NORMAL”。
             if action in PLAN_ACTIONS:
@@ -519,7 +542,7 @@ class AlgorithmNode(Node):
                 runtime.last_level = result.level
 
             if not should_publish(result):
-                # 中枢动作（TAKEOFF/HOVER/RETURN）本来就不发点，不刷日志。
+                # 中枢动作（TAKEOFF/HOVER/RETURN/PATROL）本来就不发点，不刷日志。
                 if action in PLAN_ACTIONS:
                     self.get_logger().warn(
                         f"{drone_id} 本帧不发点：level={result.level} "

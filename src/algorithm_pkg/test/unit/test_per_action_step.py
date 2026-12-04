@@ -44,7 +44,9 @@ def _jump(a, b) -> float:
 def test_action_plan_jump_respects_step(action, limit, measured):
     """场景：目标在 40 m 外，连续两帧规划同一动作。
 
-    预期：第一帧点到己方、第二帧点相对第一帧的跳变都不超过该动作上限。
+    预期：TRACK/INTERCEPT 首帧到己方与第二帧跳变均不超过动作上限；
+    ATTACK 在 P2 不再裁回 own + 0.62 m（首帧点领先机体 > max_tether=3.8 m），
+    仅在护栏对 p_prev 保持 0.62 m 步长约束。
     """
     runtime = DroneRuntime.create(PARAMS)
     now = 100.0
@@ -55,7 +57,10 @@ def test_action_plan_jump_respects_step(action, limit, measured):
 
     assert first.point is not None
     assert second.point is not None
-    assert _jump(OWN, first.point) <= limit + 1e-9
+    if action == "ATTACK":
+        assert _jump(OWN, first.point) > 3.8
+    else:
+        assert _jump(OWN, first.point) <= limit + 1e-9
     assert _jump(first.point, second.point) <= limit + 1e-9
 
     measured(

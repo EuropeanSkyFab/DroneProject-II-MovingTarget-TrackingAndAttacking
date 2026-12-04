@@ -98,6 +98,12 @@ def generate_launch_description():
                 # ? 并留出 3.0 s 追击裕量，超时后落回 L2 固定锚点。
                 {'track_lead_sec': 0.5},
                 {'track_recapture_sec': 5.0},
+
+                # ---------------- ATTACK 末段物理撞击穿越参数 ----------------
+                # ? 水平距离 <= 20.0 m 时切入穿越点 P_cmd = P_target + u * 10.0
+                # ? （L >= 1.2 * 刹车距离，12.4 m/s 下约 7.85~9.61 m）。
+                {'attack_pass_distance': 20.0},
+                {'attack_pass_lead': 10.0},
             ],
         )
     ])

@@ -406,7 +406,7 @@ src/algorithm_pkg/
 
 约束：
 
-- `TRACK/INTERCEPT/ATTACK` 发布规划点；`HOVER` 发布己方当前位置保持点；`TAKEOFF/RETURN/RESUME_PATROL` 不发布。
+- `TRACK/INTERCEPT/ATTACK` 发布规划点；`HOVER` 发布己方当前位置保持点；`TAKEOFF/RETURN/PATROL` 不发布（`RESUME_PATROL` 已于 2026-12-04 废弃并拒绝，提示改用 `PATROL`）。
 - `TRACK` 发目标预测点，不做 standoff；中枢会在 5 米内自己加环绕偏移，避免双重偏移。
 - `INTERCEPT` 不可达时发布目标运动方向后方 `d_tail=4.0m` 的尾随点；`ATTACK` 不可达时不输出尾随点，策略层返回 `None`，由适配层补当前位置保持点。
 - 高度：`TRACK/INTERCEPT` 最低 5 米，`ATTACK` 最低 3 米；最高 50 米；XY 限制 ±1000 米。

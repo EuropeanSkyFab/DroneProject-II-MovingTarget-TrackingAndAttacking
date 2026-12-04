@@ -40,7 +40,7 @@ from typing import Deque, Optional
 
 from algorithm_pkg.algorithm_core import TargetState, Vec3
 from algorithm_pkg.plan_params import PlanParams
-from algorithm_pkg.plan_types import ALL_ACTIONS
+from algorithm_pkg.plan_types import ALL_ACTIONS, DEPRECATED_ACTIONS
 
 # 时间戳比较容差，单位秒；ROS 时间戳和 ROS 时钟在同一台机器上只有
 # 微秒级抖动，1e-6 足够区分“同帧重复”和“倒退”。
@@ -693,14 +693,14 @@ def validate_cmd(json_str: object) -> CmdStatus:
         json_str: ``std_msgs/String.data`` 的原始内容。
 
     Returns:
-        ``CmdStatus``。``INVALID`` 时 ``reason`` 说明是解析失败、缺字段
-        还是动作不在枚举里；调用方应返回 L3 no_plan，而不是默认 HOVER。
+        ``CmdStatus``。``INVALID`` 时 ``reason`` 说明是解析失败、缺字段、
+        已废弃动作还是未知动作；调用方应拒绝并维持原模式，不能默认 HOVER。
 
     Note:
-        这里不把缺失/拼错的 ``action`` 修正为 HOVER。理由和 P2 的
-        ``unknown_action`` 一致：一个拼写错误不能让飞机继续按旧模式飞。
+        这里不把缺失/拼错/废弃的 ``action`` 修正为 HOVER。理由和 P2 的
+        ``unknown_action`` 一致：无效指令不能让飞机切走或维持错误模式。
     """
-    # 判断顺序固定：类型 -> 空串 -> JSON -> 对象 -> 字段 -> 动作枚举。
+    # 判断顺序固定：类型 -> 空串 -> JSON -> 对象 -> 字段 -> 废弃枚举 -> 合法枚举。
     if not isinstance(json_str, str):
         return CmdStatus(
             code=CmdCode.INVALID,
@@ -761,6 +761,14 @@ def validate_cmd(json_str: object) -> CmdStatus:
 
     raw_action = data.get("action")
     action = str(raw_action).strip().upper()
+    if action in DEPRECATED_ACTIONS:
+        return CmdStatus(
+            code=CmdCode.INVALID,
+            drone_id=str(drone_id).strip(),
+            action=action,
+            raw_action=raw_action,
+            reason="cmd_deprecated_action",
+        )
     if action not in ALL_ACTIONS:
         return CmdStatus(
             code=CmdCode.INVALID,

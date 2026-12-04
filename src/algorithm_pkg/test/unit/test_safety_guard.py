@@ -180,36 +180,53 @@ def test_step_limit_none_means_no_clip(measured):
     measured(f"point={fmt_vec(result.point)}, clipped={result.clipped}")
 
 
-def test_min_distance_guard_rejects_intercept_and_attack(measured):
-    """场景：拦截/攻击点落在目标当前位置上。
+def test_min_distance_guard_rejects_intercept_and_allows_attack(measured):
+    """场景：规划点落在目标当前位置上。
 
     操作：调用 apply_safety_guard()，target=(10,0,10)，p_goal=(10,0,10)。
     输入：min_distance=0.5。
-    预期：INTERCEPT/ATTACK 都拒绝，reason=guard_target_too_close。
+    预期：INTERCEPT 拒绝（guard_target_too_close）；ATTACK 已放开 0.5 m 内撞击，直接接受。
     """
-    for action in ("INTERCEPT", "ATTACK"):
-        result = apply_safety_guard(
-            (10.0, 0.0, 10.0),
-            None,
-            action,
-            PlanParams(),
-            1.0,
-            target=make_target(),
-        )
-        assert not result.accepted
-        assert result.rejected_reason == "guard_target_too_close"
+    intercept = apply_safety_guard(
+        (10.0, 0.0, 10.0),
+        None,
+        "INTERCEPT",
+        PlanParams(),
+        1.0,
+        target=make_target(),
+    )
+    attack = apply_safety_guard(
+        (10.0, 0.0, 10.0),
+        None,
+        "ATTACK",
+        PlanParams(),
+        1.0,
+        target=make_target(),
+    )
+    assert not intercept.accepted
+    assert intercept.rejected_reason == "guard_target_too_close"
+    assert attack.accepted
+    assert attack.point == pytest.approx((10.0, 0.0, 10.0))
 
-    measured("INTERCEPT/ATTACK 与目标重合 -> guard_target_too_close")
+    measured("INTERCEPT 重合 -> guard_target_too_close；ATTACK 放开 0.5 m -> accepted")
 
 
 def test_min_distance_boundary_is_rejected(measured):
-    """场景：点与目标的距离刚好等于 min_distance=0.5。
+    """场景：INTERCEPT 点与目标的距离刚好等于 min_distance=0.5。
 
-    操作：调用 apply_safety_guard()，mode=ATTACK。
+    操作：调用 apply_safety_guard()，mode=INTERCEPT。
     输入：p_goal=(10.5,0,10)，target=(10,0,10)。
-    预期：按 P2 的“<= min_distance 算太近”一致处理，拒绝该点。
+    预期：按 P2 的“<= min_distance 算太近”一致处理，拒绝该点；ATTACK 边界点放行。
     """
     result = apply_safety_guard(
+        (10.5, 0.0, 10.0),
+        None,
+        "INTERCEPT",
+        PlanParams(),
+        1.0,
+        target=make_target(),
+    )
+    attack_res = apply_safety_guard(
         (10.5, 0.0, 10.0),
         None,
         "ATTACK",
@@ -220,8 +237,9 @@ def test_min_distance_boundary_is_rejected(measured):
 
     assert not result.accepted
     assert result.rejected_reason == "guard_target_too_close"
+    assert attack_res.accepted
 
-    measured(f"distance=0.5 -> {result.rejected_reason}")
+    measured(f"INTERCEPT distance=0.5 -> {result.rejected_reason}; ATTACK -> accepted")
 
 
 def test_min_distance_does_not_drop_track_point(measured):
@@ -390,3 +408,29 @@ def test_step_limit_uses_action_specific_value(measured):
         f"TRACK {math.dist(track.point, prev):.3f} m，"
         f"ATTACK {math.dist(attack.point, prev):.3f} m"
     )
+
+
+def test_safety_guard_allows_pass_through_within_min_distance_and_step(measured):
+    """场景：ATTACK 末段穿越分支传入 enforce_step_limit=False, enforce_min_distance=False。
+
+    预期：点落在目标上（0 m < 0.5 m）且相对上一帧跳变 > 0.62 m 仍被接受，
+          同时演习区 XY/高度边界和单调时间戳继续生效。
+    """
+    params = PlanParams(max_step_attack=0.62, min_distance=0.5, min_alt=3.0, max_alt=50.0)
+    res = apply_safety_guard(
+        (10.0, 0.0, 1.0),
+        (0.0, 0.0, 10.0),
+        "ATTACK",
+        params,
+        now=2.0,
+        last_stamp=2.0,
+        target=(10.0, 0.0, 3.0),
+        enforce_step_limit=False,
+        enforce_min_distance=False,
+    )
+    assert res.accepted
+    assert res.point == pytest.approx((10.0, 0.0, 3.0))
+    assert res.clipped
+    assert res.stamp > 2.0
+
+    measured(f"point={fmt_vec(res.point)}, stamp={res.stamp:.6f}")

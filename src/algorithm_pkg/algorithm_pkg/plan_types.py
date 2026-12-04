@@ -19,25 +19,30 @@ from algorithm_pkg.algorithm_core import Vec3
 # 只有这三个动作需要规划节点发点。
 PLAN_ACTIONS = ("TRACK", "INTERCEPT", "ATTACK")
 
-# 中枢动作。TAKEOFF/RETURN 的坐标由中枢生成；HOVER 在 P2 里
+# 中枢动作。TAKEOFF/RETURN/PATROL 的坐标由中枢生成；HOVER 在 P2 里
 # 单独处理：发己方当前位置（宪章语义：原地保持不动）。
-CENTER_ACTIONS = ("TAKEOFF", "HOVER", "RETURN")
+CENTER_ACTIONS = ("TAKEOFF", "HOVER", "RETURN", "PATROL")
 
-# 接口里提到、但当前没有定义行为的动作。
-DEFERRED_ACTIONS = ("RESUME_PATROL",)
+# 接口预留但未定义行为的动作占位；原 RESUME_PATROL 已于 2026-12-04 废弃并移除，
+# 由课题三与中枢正式落地的 PATROL 取代。
+DEFERRED_ACTIONS: tuple[str, ...] = ()
+
+# 已废弃动作及其推荐替代动作：校验层与策略层必须显式拒绝并提示改用新枚举。
+DEPRECATED_ACTIONS = ("RESUME_PATROL",)
+DEPRECATED_REPLACEMENTS = {"RESUME_PATROL": "PATROL"}
 
 ALL_ACTIONS = CENTER_ACTIONS + PLAN_ACTIONS + DEFERRED_ACTIONS
 
 
 def mode_after_command(current: str, action: str) -> str:
-    """收到合法动作后应保持的模式。
+    """收到合法动作后应保持或切换到的模式。
 
-    中枢 main 收到 ``RESUME_PATROL`` 会告警并保持原模式；算法侧必须
-    同样处理，否则会出现“中枢还在 TRACK、算法已经静默”的分叉。
-    其他动作原样返回归一化后的名字。
+    已废弃动作 ``RESUME_PATROL`` 或未定动作不得切走当前模式；中枢收到
+    ``RESUME_PATROL`` 会拒绝并提示改用 ``PATROL``，同时维持原态，算法侧
+    必须保持一致，避免出现双边模式分叉。
     """
     normalized = str(action).strip().upper()
-    if normalized in DEFERRED_ACTIONS:
+    if normalized in DEFERRED_ACTIONS or normalized in DEPRECATED_ACTIONS:
         return str(current).strip().upper()
     return normalized
 
