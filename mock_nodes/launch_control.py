@@ -133,6 +133,11 @@ class GroundStationGUI:
         self.create_btn(btn_frame, "TRACK", 1, 1, btn_conf)
         self.create_btn(btn_frame, "INTERCEPT", 2, 0, btn_conf)
         self.create_btn(btn_frame, "ATTACK", 2, 1, {**btn_conf, "bg": "#8b0000", "activebackground": "#b22222"})
+        # 巡逻：在 100 m × 100 m、高度 20 m 的区域随机飘飞（2026-12-04 新增，
+        # 取代已废弃的 RESUME_PATROL；限幅为常规档 4.5 m/s）
+        self.create_btn(btn_frame, "PATROL", 3, 0,
+                        {**btn_conf, "bg": "#2e8b57", "activebackground": "#3cb371"},
+                        columnspan=2)
 
         # (视觉/规划注入区，你自己保留之前的代码即可)
                 # ★ 将注入区插在按钮区和指令输出终端之间
@@ -305,9 +310,10 @@ class GroundStationGUI:
             self.node_btns_stop[m["id"]] = btn_stop
             self.log_queues[m["id"]] = queue.Queue()
 
-    def create_btn(self, frame, action, row, col, config):
+    def create_btn(self, frame, action, row, col, config, columnspan=1):
         btn = tk.Button(frame, text=action, command=lambda: self.on_btn_click(action), **config)
-        btn.grid(row=row, column=col, padx=5, pady=5)
+        sticky = "ew" if columnspan > 1 else ""
+        btn.grid(row=row, column=col, columnspan=columnspan, padx=5, pady=5, sticky=sticky)
 
     def on_btn_click(self, action):
         if hasattr(self, 'ros_node') and self.ros_node:

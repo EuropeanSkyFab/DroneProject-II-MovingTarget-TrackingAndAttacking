@@ -3,6 +3,7 @@ import time
 import copy
 import math
 import json
+import random
 from rclpy.node import Node
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from geometry_msgs.msg import Vector3   # 云台
@@ -185,6 +186,28 @@ class CenterNode(Node):
         # 重捕获队形边长：必须大于避碰撤销阈值 12 m，留 2 m 余量。
         # 这样三机在正常队形下永远不会触发避碰，队形与避障解耦。
         self.RECAPTURE_SPACING = 14.0
+
+        # ===== 巡逻（PATROL）参数 =====
+        # 区域：边长 PATROL_SIZE 的方形，中心 PATROL_CENTER；高度 PATROL_ALT。
+        # 多机同时巡逻时按"当前巡逻机数"动态划分子区（见 _patrol_subarea）。
+        self.PATROL_CENTER = (0.0, 0.0)
+        self.PATROL_SIZE = 100.0
+        self.PATROL_ALT = 20.0
+        self.PATROL_WP_TOL = 2.0
+        self.PATROL_DWELL = 2.0
+        self.PATROL_MIN_SEP = 14.0
+        self._patrol_wp = {}          # {drone_id: (x, y, z)}
+        self._patrol_reach_t = {}     # {drone_id: 到达航点时刻}
+        self._patrol_log_t = {}       # {drone_id: 上次状态行时刻}
+
+        # ===== 起飞完成判定（自动转 HOVER）=====
+        # 条件：高度到位（|z - TAKEOFF_ALT| < TAKEOFF_DONE_TOL）
+        #       且竖直速度收敛（|vz| < TAKEOFF_DONE_VZ），持续 TAKEOFF_DONE_HOLD 秒。
+        self.TAKEOFF_ALT = 10.0
+        self.TAKEOFF_DONE_TOL = 0.3
+        self.TAKEOFF_DONE_VZ = 0.5
+        self.TAKEOFF_DONE_HOLD = 2.0
+        self._takeoff_done_t = {}     # {drone_id: 首次满足条件的时刻}
         
         # ===== 防撞距离参数 =====
         self.COLLISION_WARN_DIST = 10.0     # 预警开始侧滑的距离：小于它开始避让
@@ -365,6 +388,98 @@ class CenterNode(Node):
         target = copy.deepcopy(plan_point)
         target.pose.position.x = px - back * ux + lateral * nx
         target.pose.position.y = py - back * uy + lateral * ny
+        return target
+
+    # 巡逻子区动态划分
+    def _patrol_subarea(self, drone_id):
+        """按"当前处于 PATROL 的飞机"动态划分子区，返回本机的矩形范围。
+
+        为什么要动态：同时巡逻的机数会变（1~3 架），每个机数下每机负责的范围
+        应当随之变化，不能写死三等分。
+
+        当前实现：把方形区域沿 y 轴等分成 N 条横带（N = 当前巡逻机数），
+        按 swarm_config 顺序分配；N = 1 时整块区域归该机。
+        """
+        patrolling = [d for d in self.swarm_config
+                      if self.drone_modes.get(d) == "PATROL"]
+        if drone_id not in patrolling:
+            patrolling.append(drone_id)
+        n = max(1, len(patrolling))
+        idx = patrolling.index(drone_id)
+
+        cx, cy = self.PATROL_CENTER
+        half = self.PATROL_SIZE / 2.0
+        band = self.PATROL_SIZE / n
+        y0 = cy - half + band * idx
+        y1 = y0 + band
+        return (cx - half, cx + half, y0, y1)
+
+    def _sample_patrol_point(self, drone_id, tries=20):
+        """在本机子区内采样航点；尽量与其它飞机保持 PATROL_MIN_SEP。"""
+        x0, x1, y0, y1 = self._patrol_subarea(drone_id)
+        best, best_sep = None, -1.0
+        for _ in range(max(1, tries)):
+            x = random.uniform(x0, x1)
+            y = random.uniform(y0, y1)
+            sep = float("inf")
+            for other in self.swarm_config:
+                if other == drone_id:
+                    continue
+                st = self.drone_states.get(other)
+                if st is None:
+                    continue
+                sep = min(sep, math.hypot(st.pose.pose.position.x - x,
+                                          st.pose.pose.position.y - y))
+            if sep >= self.PATROL_MIN_SEP:
+                return (x, y, self.PATROL_ALT)
+            if sep > best_sep:
+                best, best_sep = (x, y, self.PATROL_ALT), sep
+        if best is not None:
+            return best
+        return ((x0 + x1) / 2.0, (y0 + y1) / 2.0, self.PATROL_ALT)
+
+    def _patrol_target(self, drone_id, my_state):
+        """巡逻状态机：采样 → 飞往 → 到达后悬停 PATROL_DWELL 秒 → 再采样。"""
+        now = time.time()
+        pos = my_state.pose.pose.position
+        wp = self._patrol_wp.get(drone_id)
+
+        if wp is not None:
+            dist = math.hypot(wp[0] - pos.x, wp[1] - pos.y)
+            if dist < self.PATROL_WP_TOL:
+                reach = self._patrol_reach_t.get(drone_id, 0.0)
+                if reach == 0.0:
+                    self._patrol_reach_t[drone_id] = now
+                elif now - reach >= self.PATROL_DWELL:
+                    wp = None
+
+        if wp is None:
+            wp = self._sample_patrol_point(drone_id)
+            self._patrol_wp[drone_id] = wp
+            self._patrol_reach_t[drone_id] = 0.0
+            # 换航点是低频事件（每 10~20 s 一次），不加节流：
+            # rclpy 的 throttle 上下文按调用点共享，三机共用同一行会互相压制。
+            self.get_logger().info(
+                f"{drone_id} 新巡逻航点 ({wp[0]:.1f}, {wp[1]:.1f}) "
+                f"高度 {wp[2]:.1f}m")
+
+        # 每 5 s 一条状态行，便于确认飞机确实在推进（不受节流影响）
+        last_log = self._patrol_log_t.get(drone_id, 0.0)
+        if now - last_log >= 5.0:
+            self._patrol_log_t[drone_id] = now
+            x0, x1, y0, y1 = self._patrol_subarea(drone_id)
+            dist = math.hypot(wp[0] - pos.x, wp[1] - pos.y)
+            self.get_logger().info(
+                f"{drone_id} 巡逻中 目标({wp[0]:.1f}, {wp[1]:.1f}) "
+                f"距 {dist:.1f}m 子区 y[{y0:.0f},{y1:.0f}]")
+
+        target = PoseStamped()
+        target.header.stamp = self.get_clock().now().to_msg()
+        target.header.frame_id = "world"
+        target.pose.position.x = float(wp[0])
+        target.pose.position.y = float(wp[1])
+        target.pose.position.z = float(wp[2])
+        target.pose.orientation.w = 1.0
         return target
 
     # 基于速度预测与动态优先级的切向势场法（3D战术版）
@@ -614,8 +729,14 @@ class CenterNode(Node):
             # ★ 动作白名单：接口规范要求 action 必须是全大写枚举值。
             #   不加校验时，拼错的动作（如 "trakc"）会被直接写进 drone_modes，
             #   而 timer_callback 里没有对应分支，该机会静默停发指令并悬停。
+            # RESUME_PATROL 已于 2026-12-04 废弃，改用 PATROL（区域内随机巡逻）
             VALID_ACTIONS = {"TAKEOFF", "HOVER", "RETURN", "TRACK",
-                             "INTERCEPT", "ATTACK", "RESUME_PATROL"}
+                             "INTERCEPT", "ATTACK", "PATROL"}
+            if action == "RESUME_PATROL":
+                self.get_logger().warn(
+                    f"拒绝执行：{new_drone_id} 的 RESUME_PATROL 已废弃，"
+                    f"请改用 PATROL（区域内随机巡逻）。")
+                return
             if action not in VALID_ACTIONS:
                 self.get_logger().warn(
                     f"拒绝执行：{new_drone_id} 收到未知动作 {action!r}，"
@@ -640,17 +761,13 @@ class CenterNode(Node):
                     self.get_logger().warn(f"拒绝执行 TAKEOFF：{new_drone_id} 已在空中，请勿重复起飞！")
                     return
             
-            # 3.5 RESUME_PATROL 为预留态：目前没有任何状态机分支与桥接档位对应它。
-            #     若直接写入 drone_modes，该机会一帧指令都不发，桥接看门狗 2 秒后介入悬停。
-            #     因此这里保持原态并告警，等后续实现了再放开。
-            if action == "RESUME_PATROL":
-                self.get_logger().warn(
-                    f"{new_drone_id} 收到 RESUME_PATROL（预留态，暂无实现），"
-                    f"保持当前状态 {current_drone_mode}。")
-                return
-
             # 4. 通过安检，更新该无人机的专属状态
             self.drone_modes[new_drone_id] = action
+            # 进出 PATROL 都清空航点状态，避免沿用上一次巡逻的旧点
+            self._patrol_wp.pop(new_drone_id, None)
+            self._patrol_reach_t.pop(new_drone_id, None)
+            self._patrol_log_t.pop(new_drone_id, None)
+            self._takeoff_done_t.pop(new_drone_id, None)
             
             # （可选）如果你代码里还有遗留的全局 active_drone_id，为了方便兼容单机逻辑，可以同步一下，但多机核心看 drone_modes
             # self.active_drone_id = new_drone_id 
@@ -715,15 +832,41 @@ class CenterNode(Node):
                     target = PoseStamped()
                     target.header.stamp = self.get_clock().now().to_msg()
                     target.header.frame_id = "world"
-                    # 原地拔高到 10 米
+                    # 原地拔高到 TAKEOFF_ALT
                     target.pose.position.x = current_x
                     target.pose.position.y = current_y
-                    target.pose.position.z = 10.0 
+                    target.pose.position.z = self.TAKEOFF_ALT
                     
-                    # 调用避障函数（起飞时防止队友在头顶重叠）
-                    self.apply_collision_avoidance(drone_id, my_state, target, mode)
+                    # ★ 起飞阶段不做水平避碰（2026-12-04 修）。
+                    #   原因：避碰是"每帧以当前位置重建目标 + 叠加固定推力"，三机坪间距
+                    #   只有 3 m，落在 6 m 危险圈内；高权限机每帧被水平推开 2 m、低权限机
+                    #   被推开 6 m，目标点越推越远，形成追不上的正反馈，实测可漂 40 m。
+                    #   起飞时三机各自在坪上、只做垂直爬升，水平已分开 3 m，无需水平排斥。
+                    # self.apply_collision_avoidance(drone_id, my_state, target, mode)
                     
                     self.send_single_target(drone_id, target)
+
+                    # ★ 起飞完成自动切 HOVER（2026-12-04 新增）
+                    #   原先起飞后一直停在 TAKEOFF，导致避碰每帧都在跑、且状态永远不收敛。
+                    now_t = time.time()
+                    vz_abs = abs(my_state.twist.twist.linear.z)
+                    if (abs(my_state.pose.pose.position.z - self.TAKEOFF_ALT) < self.TAKEOFF_DONE_TOL
+                            and vz_abs < self.TAKEOFF_DONE_VZ):
+                        t0 = self._takeoff_done_t.get(drone_id, 0.0)
+                        if t0 == 0.0:
+                            self._takeoff_done_t[drone_id] = now_t
+                        elif now_t - t0 >= self.TAKEOFF_DONE_HOLD:
+                            self.drone_modes[drone_id] = "HOVER"
+                            self._takeoff_done_t.pop(drone_id, None)
+                            self.get_logger().info(
+                                f"{drone_id} 起飞完成（高度 "
+                                f"{my_state.pose.pose.position.z:.1f} m），自动切 HOVER")
+                            if drone_id in self.action_pubs:
+                                act_msg = String()
+                                act_msg.data = "HOVER"
+                                self.action_pubs[drone_id].publish(act_msg)
+                    else:
+                        self._takeoff_done_t.pop(drone_id, None)
 
             # 悬停
             elif mode == "HOVER":
@@ -847,6 +990,13 @@ class CenterNode(Node):
                             self.action_pubs[drone_id].publish(act_msg)
 
                         self.get_logger().info(f"{drone_id} 已落地，状态机回到 GROUND")
+
+            # 巡逻：区域内随机飘飞（子区按当前巡逻机数动态划分）
+            elif mode == "PATROL":
+                if my_state is not None:
+                    target = self._patrol_target(drone_id, my_state)
+                    self.apply_collision_avoidance(drone_id, my_state, target, mode)
+                    self.send_single_target(drone_id, target)
 
             # 追踪（视觉跟飞做极限环环绕；视觉丢失则直飞规划重捕获点，不绕圈）
             elif mode == "TRACK":

@@ -1,4 +1,5 @@
 # 每次新开终端必须执行：
+cd ~/ros2_ws
 source /opt/ros/humble/setup.bash
 source ~/ros2_ws/install/setup.bash
 source ./src/flight_ctrl_pkg/scripts/env.sh
@@ -15,6 +16,8 @@ ros2 topic info /drone_1/fmu/in/trajectory_setpoint | grep "Publisher count"
 # 先清场
 pkill -f 'px4_sitl_default/bin/px4'; pkill -f 'gz sim'
 # 启动三机控制 GUI
-cd ~/ros2_ws/mock_nodes && python3 ~/ros2_ws/mock_nodes/start_swarm_sim.py
+cd ~/ros2_ws && python3 ~/ros2_ws/mock_nodes/start_swarm_sim.py
 # 启动敌机控制 GUI
-cd ~/ros2_ws/mock_nodes && python3 ~/ros2_ws/mock_nodes/enemy_control_gui.py
+cd ~/ros2_ws && python3 ~/ros2_ws/mock_nodes/enemy_control_gui.py
+# 启动联调控制界面
+cd ~/ros2_ws && python3 ~/ros2_ws/mock_nodes/launch_control.py
