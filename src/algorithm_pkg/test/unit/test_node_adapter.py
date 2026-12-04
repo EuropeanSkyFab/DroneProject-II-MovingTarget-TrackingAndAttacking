@@ -430,3 +430,72 @@ def test_track_recapture_carries_target_source_stamp_and_defers_anchor(measured)
         f"2.5s={recap.reason} source={recap.source_stamp:.2f}; "
         f"5.2s={timeout.reason} anchor_x={timeout.point[0]:.2f}"
     )
+
+
+def test_patrol_stops_publishing_and_clears_anchors(measured):
+    """场景：飞机在 HOVER / 失标 L2 后切换到 PATROL。
+
+    预期：适配层停止发布（point=None，should_publish=False，
+          reason=patrol_center_generated），并清空 hover_anchor / l2_anchor / l3_anchor。
+    """
+    params = _params()
+    runtime = DroneRuntime.create(params)
+
+    hover_res = plan_drone(
+        runtime, "HOVER", (1.0, 2.0, 10.0), None, 99.0, 100.0, params
+    )
+    assert should_publish(hover_res)
+    assert runtime.hover_anchor is not None
+
+    patrol_res = plan_drone(
+        runtime, "PATROL", (1.0, 2.0, 10.0), None, 99.1, 100.1, params
+    )
+    assert not should_publish(patrol_res)
+    assert patrol_res.point is None
+    assert patrol_res.reason == "patrol_center_generated"
+    assert runtime.hover_anchor is None
+    assert runtime.l2_anchor is None
+    assert runtime.l3_anchor is None
+
+    measured(f"point={patrol_res.point}, reason={patrol_res.reason}, anchors=cleared")
+
+
+def test_attack_pass_through_switches_at_20m_and_crosses_05m(measured):
+    """场景：ATTACK 从 25 m 外切入 20 m 内穿越点，并在距目标 0.2 m 内继续发布。
+
+    预期：25 m 时走 intercept_point；进入 18 m 瞬间立刻切 attack_pass_through=(28,0,10)，
+          不被 p_prev 的 0.62 m 步长拖慢；距目标 0.2 m 仍输出 (20.2,0,10)，不触发拒发保持。
+    """
+    params = PlanParams(
+        v_max_attack=12.4,
+        max_step_attack=0.62,
+        min_distance=0.5,
+        attack_pass_distance=20.0,
+        attack_pass_lead=10.0,
+    )
+    runtime = DroneRuntime.create(params)
+    tgt_far = _target(100.0, position=(25.0, 0.0, 10.0), velocity=(0.0, 0.0, 0.0))
+    r1 = plan_drone(runtime, "ATTACK", (0.0, 0.0, 10.0), tgt_far, 100.0, 100.0, params)
+    assert r1.reason == "intercept_point"
+
+    tgt_near = _target(100.05, position=(25.0, 0.0, 10.0), velocity=(0.0, 0.0, 0.0))
+    r2 = plan_drone(runtime, "ATTACK", (7.0, 0.0, 10.0), tgt_near, 100.05, 100.05, params)
+    assert r2.reason == "attack_pass_through"
+    assert r2.point == pytest.approx((35.0, 0.0, 10.0))
+
+    tgt_close = _target(100.10, position=(25.0, 0.0, 10.0), velocity=(0.0, 0.0, 0.0))
+    r3 = plan_drone(runtime, "ATTACK", (24.8, 0.0, 10.0), tgt_close, 100.10, 100.10, params)
+    assert should_publish(r3)
+    assert r3.reason == "attack_pass_through"
+    assert r3.point == pytest.approx((35.0, 0.0, 10.0))
+
+    # 穿飞到目标后方 0.5 m 时，因近距锁存仍在激活期，不能 180° 折返指回 (15,0,10)。
+    tgt_passed = _target(100.15, position=(25.0, 0.0, 10.0), velocity=(0.0, 0.0, 0.0))
+    r4 = plan_drone(runtime, "ATTACK", (25.5, 0.0, 10.0), tgt_passed, 100.15, 100.15, params)
+    assert should_publish(r4)
+    assert r4.reason == "attack_pass_through"
+    assert r4.point == pytest.approx((35.0, 0.0, 10.0))
+
+    measured(
+        f"25m={r1.reason}; 18m={r2.point}; 0.2m={r3.point}; passed={r4.point}"
+    )

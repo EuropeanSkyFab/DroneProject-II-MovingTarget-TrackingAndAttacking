@@ -32,6 +32,8 @@ def test_launch_uses_per_action_step_and_w11_speed(measured):
         "{'max_step_attack': 0.62}",
         "{'track_lead_sec': 0.5}",
         "{'track_recapture_sec': 5.0}",
+        "{'attack_pass_distance': 20.0}",
+        "{'attack_pass_lead': 10.0}",
     ):
         assert item in text, item
 
@@ -60,12 +62,16 @@ def test_production_baseline_parses_launch_values(measured):
     ``test_capability_baseline.py``。
     """
     assert PRODUCTION_PARAMS.v_max_attack == pytest.approx(12.40)
+    assert PRODUCTION_PARAMS.v_max_for("PATROL") == pytest.approx(4.50)
+    assert PRODUCTION_PARAMS.max_step_for("PATROL") == pytest.approx(0.225)
     assert PRODUCTION_PARAMS.max_step_for("TRACK") == pytest.approx(0.225)
     assert PRODUCTION_PARAMS.max_step_for("INTERCEPT") == pytest.approx(0.38)
     assert PRODUCTION_PARAMS.max_step_for("ATTACK") == pytest.approx(0.62)
     assert PRODUCTION_PARAMS.max_pred_age == pytest.approx(0.45)
     assert PRODUCTION_PARAMS.track_lead_sec == pytest.approx(0.5)
     assert PRODUCTION_PARAMS.track_recapture_sec == pytest.approx(5.0)
+    assert PRODUCTION_PARAMS.attack_pass_distance == pytest.approx(20.0)
+    assert PRODUCTION_PARAMS.attack_pass_lead == pytest.approx(10.0)
     assert CAPABILITY_PARAMS.v_max_attack == pytest.approx(14.80)
     assert CAPABILITY_PARAMS.max_step_for("TRACK") == pytest.approx(0.74)
     measured(

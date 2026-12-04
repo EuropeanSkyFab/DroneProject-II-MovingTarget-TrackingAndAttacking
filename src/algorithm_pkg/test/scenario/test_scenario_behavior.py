@@ -487,18 +487,18 @@ def test_scenario5_faster_target_without_solution_uses_tail_point(measured, scen
 
 
 def test_scenario6_target_behind_triggers_u_turn_check(measured, scenario_chart):
-    """目标跑到己方身后：INTERCEPT 判掉头不可达退尾随点，ATTACK 不做该判定。
+    """目标跑到己方身后：INTERCEPT 判掉头不可达退尾随点，ATTACK 不判掉头且近距直穿。
 
     场景：己方在 (0,0,5) m 以 5 m/s 沿 +x 飞；目标在 (-2,0,5) m 以
     4 m/s 沿 -x 远离，20 Hz 两帧拟合出 v=(-4,0,0)。v_max_intercept=7.60
     m/s，a_max=9.79 m/s²，yaw_rate_max=172.4°/s；INTERCEPT 步长 0.38 m，
-    ATTACK 步长 0.62 m。
+    ATTACK 启用 20 m 穿越点（L=10 m）且放开 own+0.62 m 拉近裁剪。
 
     预期：拦截方程正根 t≈0.556 s，原始拦截点 (-4.22,0,5) 在己方身后，
     要 180° 掉头，所需半径 2.11 m < R_min(5 m/s)=2.55 m，INTERCEPT 退
     目标后方 4 m 的尾随点 (2,0,5)，INTERCEPT 步长裁到 (0.38,0,5)。同一
-    几何 ATTACK 不做掉头判定，照发拦截点 (-2.95,0,5) 方向的 (-0.62 m 内)
-    点 (-0.62,0,5)。
+    几何 ATTACK 因距目标仅 2.0 m（<=20 m）且不做掉头判定，直接输出穿越点
+    (-12.0,0,5)。
     """
     buffer = TargetBuffer()
     buffer.offer(99.95, (-1.8, 0.0, 5.0), 99.95)
@@ -557,7 +557,10 @@ def test_scenario6_target_behind_triggers_u_turn_check(measured, scenario_chart)
     assert intercept.point == pytest.approx((0.38, 0.0, 5.0))
     assert intercept.clipped is True
 
-    # 同一几何换 ATTACK：不做掉头判定，照发拦截点，哪怕它也在身后。
+    # 同一几何换 ATTACK：已在 20 m 内（2.0 m），按拦截点叠加 10 m 穿透点
+    # (-2.95 - 10, 0, 5) = (-12.9524, 0, 5)，不做掉头判定，也不再裁回 own + 0.62 m。
+    expected_tgo = 2.0 / (PRODUCTION_PARAMS.v_max_attack - 4.0)
+    expected_pass_x = -2.0 - 4.0 * expected_tgo - PRODUCTION_PARAMS.attack_pass_lead
     attack_runtime = DroneRuntime.create(PRODUCTION_PARAMS)
     attack = plan_drone(
         attack_runtime,
@@ -570,14 +573,11 @@ def test_scenario6_target_behind_triggers_u_turn_check(measured, scenario_chart)
         ego_velocity=own_velocity,
     )
     assert should_publish(attack)
-    assert attack.reason == "intercept_point"
+    assert attack.reason == "attack_pass_through"
     assert attack.reachable is True
-    assert attack.t_go == pytest.approx(0.2381, abs=1e-3)
-    raw_attack_x = state.position[0] + state.velocity[0] * attack.t_go
-    assert raw_attack_x == pytest.approx(-2.9524, abs=1e-3)
-    assert raw_attack_x < own[0]
-    assert attack.point == pytest.approx((-0.62, 0.0, 5.0))
-    assert attack.clipped is True
+    assert attack.t_go is None
+    assert attack.point == pytest.approx((expected_pass_x, 0.0, 5.0), abs=1e-4)
+    assert attack.clipped is False
     scenario_chart.add(100.0, own=(0.0, 0.0, 5.0),
                        target=state.position, point=intercept.point,
                        level=intercept.level, reason=intercept.reason,
@@ -593,8 +593,7 @@ def test_scenario6_target_behind_triggers_u_turn_check(measured, scenario_chart)
         f"R_req={required_radius:.2f}m < R_min={min_radius:.2f}m → "
         f"退尾随点={_fmt(raw_tail)}，max_step 裁到={_fmt(intercept.point)} "
         f"reason={intercept.reason} | "
-        f"ATTACK 不判掉头，t_go={attack.t_go:.3f}s "
-        f"原始点=({raw_attack_x:.2f},0,5)，裁到={_fmt(attack.point)} "
+        f"ATTACK 2 m 处于 20 m 穿越窗，直接输出穿越点={_fmt(attack.point)} "
         f"reason={attack.reason}"
     )
 

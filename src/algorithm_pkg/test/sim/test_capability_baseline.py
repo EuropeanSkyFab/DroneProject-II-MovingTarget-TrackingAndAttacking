@@ -67,14 +67,14 @@ def test_capability_chase_catches_2mps_target(measured):
 
 
 def test_capability_attack_is_faster_than_production(measured):
-    """场景：同一几何 ATTACK，能力基线的 t_go 更短、单帧位移更大。
+    """场景：同一 20 m 外几何 ATTACK，能力基线的拦截时间 t_go 更短。
 
-    输入：己方 (0,0,5) 以 5 m/s 沿 +x，目标 (-2,0,5) 以 4 m/s 沿 -x。
-    预期：能力基线 ``v_max_attack=14.80`` 的 t_go 小于生产值 12.40 的
-    t_go；两侧都按各自 ATTACK 步长裁剪，能力 0.74 m、生产 0.62 m。
+    输入：己方 (0,0,5) 以 5 m/s 沿 +x，目标 (-25,0,5) 以 4 m/s 沿 -x（水平 > 20 m）。
+    预期：能力基线 ``v_max_attack=14.80`` 的 t_go 小于生产值 12.40 的 t_go；
+          且两者均不再把远端拦截点裁回 own + max_step。
     """
     target = TargetState(
-        position=(-2.0, 0.0, 5.0),
+        position=(-25.0, 0.0, 5.0),
         velocity=(-4.0, 0.0, 0.0),
         stamp=T_START,
         age=0.0,
@@ -118,9 +118,9 @@ def test_capability_attack_is_faster_than_production(measured):
         production.point[1] - own[1],
         production.point[2] - own[2],
     )
-    assert capability_distance == pytest.approx(0.74, abs=1e-6)
-    assert production_distance == pytest.approx(0.62, abs=1e-6)
+    assert capability_distance > 25.0
+    assert production_distance > 25.0
     measured(
-        f"能力 t_go={capability.t_go:.4f}s，点距己方 0.74 m；"
-        f"生产 t_go={production.t_go:.4f}s，点距己方 0.62 m"
+        f"能力 t_go={capability.t_go:.4f}s（点距 {capability_distance:.2f} m）；"
+        f"生产 t_go={production.t_go:.4f}s（点距 {production_distance:.2f} m）"
     )

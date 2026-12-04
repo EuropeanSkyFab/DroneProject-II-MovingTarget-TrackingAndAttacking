@@ -736,3 +736,36 @@ def test_track_recapture_extrapolates_in_l2_until_timeout(measured):
         f"2.5s 重捕获点={fmt_vec(recap_result.point)} ({recap_result.reason}); "
         f"5.5s 超时={timeout_result.reason}"
     )
+
+
+def test_patrol_passes_through_and_resume_patrol_rejected(measured):
+    """场景：PATROL 按中枢动作透传不发点；已废弃 RESUME_PATROL 返回 CMD_INVALID。
+
+    操作：分别用 PATROL 与 RESUME_PATROL 调用 plan_with_degrade()。
+    输入：无目标状态下先后传入 PATROL 和 RESUME_PATROL。
+    预期：PATROL 返回 NORMAL + point=None + reason=patrol_center_generated 且
+          不驱动 FSM 降级；RESUME_PATROL 返回 NO_PLAN + CMD_INVALID +
+          resume_patrol_deprecated，也不改变 FSM 状态。
+    """
+    params = PlanParams()
+    fsm = DegradeFSM(params)
+
+    patrol = tick(fsm, params, 1.0, action="PATROL", target=None)
+    assert patrol.point is None
+    assert patrol.level == DegradeLevel.NORMAL.value
+    assert patrol.anomaly is None
+    assert patrol.reason == "patrol_center_generated"
+    assert fsm.level is DegradeLevel.NORMAL
+    assert fsm.bad_frames == 0
+
+    deprecated = tick(fsm, params, 1.05, action="RESUME_PATROL", target=None)
+    assert deprecated.point is None
+    assert deprecated.level == DegradeLevel.NO_PLAN.value
+    assert deprecated.anomaly == ANOMALY_CMD_INVALID
+    assert deprecated.reason == "resume_patrol_deprecated"
+    assert fsm.level is DegradeLevel.NORMAL
+
+    measured(
+        f"PATROL=({patrol.level}, {patrol.reason}); "
+        f"RESUME_PATROL=({deprecated.level}, {deprecated.reason})"
+    )

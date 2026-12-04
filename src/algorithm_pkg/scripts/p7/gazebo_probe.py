@@ -6,7 +6,7 @@
 用法（容器内，整栈已启动）：
     python3 gazebo_probe.py --scenario hover --out /root/ros2_ws/.p5/evidence/runs/p7
     python3 gazebo_probe.py --scenario l2 --out /root/ros2_ws/.p5/evidence/runs/p7
-    python3 gazebo_probe.py --scenario resume --out /root/ros2_ws/.p5/evidence/runs/p7
+    python3 gazebo_probe.py --scenario patrol --out /root/ros2_ws/.p5/evidence/runs/p7
     python3 gazebo_probe.py --scenario speed --mode ATTACK --out /root/ros2_ws/.p5/evidence/runs/p7
     python3 gazebo_probe.py --scenario delay --delay 0.5 --out /root/ros2_ws/.p5/evidence/runs/p7
 """
@@ -30,7 +30,7 @@ from std_msgs.msg import Empty, String
 TAKEOFF_AT = 0.5
 TAKEOFF_ALT = 6.0
 TAKEOFF_TIMEOUT = 30.0
-SCENARIOS = ("hover", "l2", "resume", "speed", "delay")
+SCENARIOS = ("hover", "l2", "patrol", "resume", "speed", "delay")
 
 
 class GazeboProbe(Node):
@@ -131,6 +131,9 @@ class GazeboProbe(Node):
         if self.args.scenario == "hover" and not self.hover_sent and elapsed >= self.args.hover_after:
             self.hover_sent = True
             self._cmd("HOVER")
+        if self.args.scenario == "patrol" and not self.resume_sent and elapsed >= self.args.resume_after:
+            self.resume_sent = True
+            self._cmd("PATROL")
         if self.args.scenario == "resume" and not self.resume_sent and elapsed >= self.args.resume_after:
             self.resume_sent = True
             self._cmd("RESUME_PATROL")
@@ -233,7 +236,12 @@ class GazeboProbe(Node):
                 1e-9, plan_after[-1][0] - plan_after[0][0]
             )
         # 固定点场景：看事件之后规划点和己方的变化范围。
-        event_text = {"hover": "发 HOVER", "l2": "目标流停止", "resume": "发 RESUME_PATROL"}
+        event_text = {
+            "hover": "发 HOVER",
+            "l2": "目标流停止",
+            "patrol": "发 PATROL",
+            "resume": "发 RESUME_PATROL",
+        }
         if self.args.scenario in event_text:
             event_t = next(
                 (e[0] for e in self.events if event_text[self.args.scenario] in e[1]),
@@ -251,15 +259,16 @@ class GazeboProbe(Node):
                     result["own_span_x"] = max(s[2] for s in own_window) - min(s[2] for s in own_window)
                     result["own_span_y"] = max(s[3] for s in own_window) - min(s[3] for s in own_window)
                 result["event_t"] = event_t
-        if self.args.scenario == "resume":
+        if self.args.scenario in ("patrol", "resume"):
+            tag = "发 PATROL" if self.args.scenario == "patrol" else "RESUME_PATROL"
             event_t = next(
-                (e[0] for e in self.events if "RESUME_PATROL" in e[1]), None
+                (e[0] for e in self.events if tag in e[1]), None
             )
             if event_t is not None:
                 before = [p for p in self.plans if event_t - 2.0 <= p[0] < event_t]
                 after = [p for p in self.plans if event_t <= p[0] < event_t + 2.0]
-                result["plan_before_resume"] = len(before)
-                result["plan_after_resume"] = len(after)
+                result["plan_before_switch"] = len(before)
+                result["plan_after_switch"] = len(after)
         return result
 
 

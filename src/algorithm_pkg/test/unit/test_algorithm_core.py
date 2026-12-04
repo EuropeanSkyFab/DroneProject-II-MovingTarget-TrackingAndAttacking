@@ -906,3 +906,109 @@ def test_track_lead_falls_back_when_single_frame_or_negative(measured):
         )
 
     measured(f"单帧退回={fmt_vec(result.point)}, 负引导抛 ValueError")
+
+
+def test_attack_pass_through_within_20m_and_ignores_min_distance(measured):
+    """场景：ATTACK 在水平 20 m 内进入末段三维穿越分支，且穿入 0.5 m 内不拒发。
+
+    操作：在水平 10 m（z 差 4 m）、0.2 m（<= min_distance=0.5）调用 solve_intercept(mode="ATTACK")，
+          另在水平 25 m（> 20 m）校验仍走拦截点。
+    预期：20 m 内沿三维射线 own -> P_target 延伸 10 m（保持高度滑行线经过目标），
+          reason=attack_pass_through，即使距离仅 0.2 m 也不返回 target_too_close；
+          25 m 外仍返回 intercept_point。
+    """
+    near = make_state((10.0, 0.0, 12.0), (0.0, 0.0, 0.0), velocity_valid=False)
+    res_10m = solve_intercept(
+        (0.0, 0.0, 8.0),
+        near,
+        12.4,
+        mode="ATTACK",
+        min_distance=0.5,
+        attack_pass_distance=20.0,
+        attack_pass_lead=10.0,
+    )
+    assert res_10m.reason == "attack_pass_through"
+    assert res_10m.reachable is True
+    assert res_10m.t_go is None
+    scale = 10.0 / (10.0**2 + 4.0**2) ** 0.5
+    assert res_10m.point == pytest.approx(
+        (10.0 + 10.0 * scale, 0.0, 12.0 + 4.0 * scale), abs=1e-4
+    )
+
+    inside_half = make_state((10.2, 0.0, 10.0), (0.0, 0.0, 0.0), velocity_valid=False)
+    res_02m = solve_intercept(
+        (10.0, 0.0, 10.0),
+        inside_half,
+        12.4,
+        mode="ATTACK",
+        min_distance=0.5,
+        attack_pass_distance=20.0,
+        attack_pass_lead=10.0,
+    )
+    assert res_02m.reason == "attack_pass_through"
+    assert res_02m.point == pytest.approx((20.2, 0.0, 10.0))
+
+    far = make_state((25.0, 0.0, 10.0), (-2.0, 0.0, 0.0))
+    res_25m = solve_intercept(
+        (0.0, 0.0, 10.0),
+        far,
+        12.4,
+        mode="ATTACK",
+        min_distance=0.5,
+        attack_pass_distance=20.0,
+        attack_pass_lead=10.0,
+    )
+    assert res_25m.reason == "intercept_point"
+    assert res_25m.t_go is not None
+
+    measured(
+        f"10m={fmt_vec(res_10m.point)}; 0.2m={fmt_vec(res_02m.point)}; "
+        f"25m={res_25m.reason} (t_go={res_25m.t_go:.2f}s)"
+    )
+
+
+def test_attack_pass_through_coincident_xy_falls_back_to_velocity(measured):
+    """场景：ATTACK 穿越时己方与目标水平坐标恰好重合（|Δxy|=0）。
+
+    操作：own=(10,0,5), target=(10,0,8), own_velocity=(0,5,0) 调用 solve_intercept()。
+    预期：沿己方水平速度方向 (+y) 延申 10 m，得到 (10,10,8)，不除零。
+    """
+    target = make_state((10.0, 0.0, 8.0), (0.0, 0.0, 0.0), velocity_valid=False)
+    res = solve_intercept(
+        (10.0, 0.0, 5.0),
+        target,
+        12.4,
+        mode="ATTACK",
+        own_velocity=(0.0, 5.0, 0.0),
+        attack_pass_distance=20.0,
+        attack_pass_lead=10.0,
+    )
+    assert res.reason == "attack_pass_through"
+    assert res.point == pytest.approx((10.0, 10.0, 8.0))
+
+    measured(f"coincident point={fmt_vec(res.point)}")
+
+
+def test_attack_pass_through_cross_target_uses_intercept_lead(measured):
+    """场景：20 m 穿越窗内目标横向高速运动，应按拦截点前向提前量延申。
+
+    操作：己方在 (0,0,10)，目标在 (15,0,10) 以 +y=4 m/s 横穿，v_max=12.4 m/s。
+    预期：不再直指目标当前位置 (25,0,10)，而是先解出拦截点 P_hit，再沿
+          己方→P_hit 水平方向延伸 10 m（y > 3.0 m），消除横穿脱靶。
+    """
+    target = make_state((15.0, 0.0, 10.0), (0.0, 4.0, 0.0), velocity_valid=True)
+    res = solve_intercept(
+        (0.0, 0.0, 10.0),
+        target,
+        12.4,
+        mode="ATTACK",
+        attack_pass_distance=20.0,
+        attack_pass_lead=10.0,
+    )
+    assert res.reason == "attack_pass_through"
+    assert res.point is not None
+    assert res.point[0] > 23.0
+    assert res.point[1] > 5.0
+    assert res.point[2] == pytest.approx(10.0)
+
+    measured(f"crossing pass point={fmt_vec(res.point)}")

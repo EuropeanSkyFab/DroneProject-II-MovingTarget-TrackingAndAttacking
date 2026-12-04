@@ -42,9 +42,13 @@ def test_v_max_for_selects_by_action(measured):
     params = PlanParams()
 
     assert params.v_max_for("TRACK") == pytest.approx(6.0)
+    assert params.v_max_for("PATROL") == pytest.approx(6.0)
     assert params.v_max_for("INTERCEPT") == pytest.approx(6.0)
     assert params.v_max_for("ATTACK") == pytest.approx(6.0)
     assert params.v_max_for("something") == pytest.approx(6.0)
+
+    launch_regular = PlanParams(v_max=4.50, v_max_intercept=7.60, v_max_attack=12.40)
+    assert launch_regular.v_max_for("PATROL") == pytest.approx(4.50)
 
     measured(
         f"TRACK={params.v_max_for('TRACK'):.1f}, "
@@ -186,6 +190,10 @@ def test_max_step_none_means_no_limit(measured):
         {"track_lead_sec": math.nan},
         {"track_recapture_sec": -1.0},
         {"track_recapture_sec": math.inf},
+        {"attack_pass_distance": -0.1},
+        {"attack_pass_distance": math.nan},
+        {"attack_pass_lead": -1.0},
+        {"attack_pass_lead": math.inf},
         {"v_max": math.nan},
         {"t_go_max": math.inf},
         {"min_alt": math.nan},
@@ -223,6 +231,7 @@ def test_max_step_for_action_uses_override_or_fallback(measured):
         max_step_attack=0.62,
     )
     assert params.max_step_for("TRACK") == pytest.approx(0.225)
+    assert params.max_step_for("PATROL") == pytest.approx(0.225)
     assert params.max_step_for("intercept") == pytest.approx(0.38)
     assert params.max_step_for(" Attack ") == pytest.approx(0.62)
     assert params.max_step_for("HOVER") == pytest.approx(0.30)

@@ -1,7 +1,7 @@
 """单节点冒烟：假 state/视觉/指令，观察 /planning/target_pose。
 
-场景：TAKEOFF -> TRACK -> ATTACK（目标 20m/s 远离）-> 非法指令 -> RESUME_PATROL。
-预期：TRACK 发预测点；ATTACK 无解发己方保持点；非法指令被忽略；RESUME 后停发。
+场景：TAKEOFF -> TRACK -> ATTACK（目标远离）-> 非法指令 -> RESUME_PATROL（废弃）-> PATROL。
+预期：TRACK 发预测点；ATTACK 无解发己方保持点；非法指令与废弃 RESUME_PATROL 被忽略并保持 ATTACK；切 PATROL 后停发。
 """
 
 from __future__ import annotations
@@ -19,10 +19,11 @@ PHASE = [
     (0.30, "TAKEOFF"),
     (0.80, "TRACK"),
     (2.30, "ATTACK"),
-    (3.80, "BOGUS"),
-    (4.30, "RESUME_PATROL"),
+    (3.60, "BOGUS"),
+    (4.00, "RESUME_PATROL"),
+    (4.50, "PATROL"),
 ]
-END_AT = 5.50
+END_AT = 5.80
 
 
 class Smoke(Node):
@@ -107,7 +108,7 @@ def main() -> int:
         )
     )
 
-    attack = window(node.messages, 2.4, 3.7)
+    attack = window(node.messages, 2.4, 3.5)
     ok_attack = len(attack) >= 5 and all(
         d.get("action") == "ATTACK"
         and abs(float(d.get("x", 999.0))) < 1.0
@@ -123,22 +124,22 @@ def main() -> int:
         )
     )
 
-    bogus = window(node.messages, 3.85, 4.25)
+    ignored = window(node.messages, 3.65, 4.40)
     checks.append(
         (
-            "非法指令被忽略且节点不退出",
-            len(bogus) >= 2
-            and all(d.get("action") == "ATTACK" for _, _, d in bogus),
-            f"count={len(bogus)}",
+            "非法与废弃 RESUME_PATROL 指令被拒绝且保持 ATTACK",
+            len(ignored) >= 5
+            and all(d.get("action") == "ATTACK" for _, _, d in ignored),
+            f"count={len(ignored)}",
         )
     )
 
-    after_resume = window(node.messages, 4.45, END_AT)
+    after_patrol = window(node.messages, 4.65, END_AT)
     checks.append(
         (
-            "RESUME_PATROL 后停发",
-            len(after_resume) == 0,
-            f"count={len(after_resume)}",
+            "PATROL 后停发",
+            len(after_patrol) == 0,
+            f"count={len(after_patrol)}",
         )
     )
 

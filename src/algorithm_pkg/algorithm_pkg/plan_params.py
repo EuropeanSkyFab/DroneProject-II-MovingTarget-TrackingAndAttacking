@@ -96,6 +96,11 @@ class PlanParams:
             需覆盖中枢 ``VISION_EXPIRE=2.0 s`` 切换窗口并留出主动追击裕量；
             超时后回落到 L2 固定锚点防止越界（代码兜底 0.0，launch 与节点
             默认 5.0 s）。
+        attack_pass_distance: ``ATTACK`` 末段启用水平穿越点的水平距离阈值，米。
+            己方到目标水平距离 ``<= attack_pass_distance`` 时切为目标后方穿越点；
+            0 表示关闭该末段分支（代码兜底 0.0，launch 与节点默认 20.0 m）。
+        attack_pass_lead: ``ATTACK`` 末段穿越点沿水平连线向目标后方的延伸
+            距离 ``L``，米（需 ``>= 1.2 * 刹车距离``；launch 默认 10.0 m）。
     """
 
     # ! 代码兜底仍是宪章值；launch 用本机实测口径。理论值不是本机实测。
@@ -135,16 +140,20 @@ class PlanParams:
     target_min_alt: float = 0.0
     track_lead_sec: float = 0.0
     track_recapture_sec: float = 0.0
+    attack_pass_distance: float = 0.0
+    attack_pass_lead: float = 0.0
 
     def max_step_for(self, action: object) -> Optional[float]:
         """返回某个动作的单帧最大位移，米。
 
-        ``TRACK``/``INTERCEPT``/``ATTACK`` 优先用各自的专用值；没配时
-        回落到 ``max_step``。其他动作（HOVER 等）一律用 ``max_step``。
+        ``TRACK`` 与 ``PATROL`` 沿用常规档 ``max_step_track``（禁止为
+        ``PATROL`` 单开档位或放宽限幅）；``INTERCEPT``/``ATTACK`` 用
+        各自专用值；其余未专用动作回落到 ``max_step``。
         """
         key = str(action).strip().upper()
         override = {
             "TRACK": self.max_step_track,
+            "PATROL": self.max_step_track,
             "INTERCEPT": self.max_step_intercept,
             "ATTACK": self.max_step_attack,
         }.get(key)
@@ -235,12 +244,17 @@ class PlanParams:
             raise ValueError("track_lead_sec must be non-negative")
         if not isfinite(self.track_recapture_sec) or self.track_recapture_sec < 0.0:
             raise ValueError("track_recapture_sec must be non-negative")
+        if not isfinite(self.attack_pass_distance) or self.attack_pass_distance < 0.0:
+            raise ValueError("attack_pass_distance must be non-negative")
+        if not isfinite(self.attack_pass_lead) or self.attack_pass_lead < 0.0:
+            raise ValueError("attack_pass_lead must be non-negative")
 
     def v_max_for(self, action: str) -> float:
-        """按动作选速度上限；未知动作退回 ``v_max``。
+        """按动作选速度上限；``PATROL`` 及常规/未知动作返回 ``v_max``。
 
-        ``plan()`` 会先拒绝未知动作，所以这里的兜底只防调用方直接
-        拿这个方法来选速度。
+        ``PATROL`` 必须沿用常规档 ``v_max``（4.5 m/s），禁止单开档位或沿用
+        切入前的 ``INTERCEPT`` / ``ATTACK`` 档。``plan()`` 会先拒绝未知动作，
+        所以这里的兜底只防调用方直接拿这个方法来选速度。
         """
         normalized = str(action).strip().upper()
         if normalized == "INTERCEPT":

@@ -41,17 +41,19 @@ def fmt_vec(value):
 
 
 def test_center_generated_actions_have_no_point(measured):
-    """场景：TAKEOFF/RETURN 的坐标由中枢生成。
+    """场景：TAKEOFF/RETURN/PATROL 的坐标由中枢生成。
 
     操作：分别调用 plan()。
-    输入：action 为 TAKEOFF/RETURN，目标有效，己方在原点。
-    预期：point=None，reason 分别说明“中枢负责”。
+    输入：action 为 TAKEOFF/RETURN/PATROL（含大小写空格），目标有效，己方在原点。
+    预期：point=None，reason 分别说明“中枢负责”，不得发布规划点。
     """
     target = make_target()
     own = (0.0, 0.0, 10.0)
     expected = {
         "TAKEOFF": "takeoff_center_generated",
         "RETURN": "return_center_generated",
+        "PATROL": "patrol_center_generated",
+        " patrol ": "patrol_center_generated",
     }
 
     for action, reason in expected.items():
@@ -60,7 +62,7 @@ def test_center_generated_actions_have_no_point(measured):
         assert result.reason == reason
         assert not result.should_publish
 
-    measured("TAKEOFF/RETURN -> point=None；原因分别为 takeoff/return_center_generated")
+    measured("TAKEOFF/RETURN/PATROL -> point=None；原因分别为 *_center_generated")
 
 
 def test_hover_publishes_current_position(measured):
@@ -111,12 +113,12 @@ def test_hover_without_own_position_has_no_point(measured):
     measured(f"point=None, reason={result.reason}")
 
 
-def test_resume_patrol_is_explicitly_unspecified(measured):
-    """场景：接口里提到了 RESUME_PATROL，但没有定义它的坐标规则。
+def test_resume_patrol_is_deprecated_and_rejected(measured):
+    """场景：RESUME_PATROL 已于 2026-12-04 废弃，改为 PATROL。
 
     操作：调用 plan("RESUME_PATROL", ...)。
     输入：有效目标和己方位置。
-    预期：point=None，reason=resume_patrol_unspecified，不猜行为。
+    预期：point=None，reason=resume_patrol_deprecated，显式拒绝并引导改用 PATROL。
     """
     result = plan(
         "RESUME_PATROL",
@@ -125,7 +127,7 @@ def test_resume_patrol_is_explicitly_unspecified(measured):
     )
 
     assert result.point is None
-    assert result.reason == "resume_patrol_unspecified"
+    assert result.reason == "resume_patrol_deprecated"
 
     measured(f"reason={result.reason}, point={result.point}")
 
@@ -408,3 +410,36 @@ def test_max_step_clips_and_marks_result(measured):
     assert result.clipped
 
     measured(f"point={fmt_vec(result.point)}, clipped={result.clipped}")
+
+
+def test_attack_releases_own_step_clamp_and_clamps_bounds(measured):
+    """场景：ATTACK 在 P2 不再先把点裁回 own + 0.62 m，仅保留 XY/高度边界保护。
+
+    操作：配置 max_step_attack=0.62、attack_pass_distance=20、attack_pass_lead=10：
+          1) 水平 10 m（己方 z=5、单帧低矮目标 z=1）-> 沿三维射线延伸至约
+             (19.28,0,-2.71)，再被 min_alt=3.0 裁到 (19.2848,0,3.0)；
+          2) 水平 30 m 运动目标 -> 输出原始拦截点，不裁回 own + 0.62。
+    """
+    params = PlanParams(
+        v_max_attack=12.4,
+        max_step_attack=0.62,
+        min_alt=3.0,
+        max_alt=50.0,
+        max_xy=1000.0,
+        attack_pass_distance=20.0,
+        attack_pass_lead=10.0,
+    )
+    near = make_target(position=(10.0, 0.0, 1.0), velocity_valid=False)
+    res_near = plan("ATTACK", (0.0, 0.0, 5.0), near, params)
+    assert res_near.reason == "attack_pass_through"
+    scale_x = 10.0 / (10.0**2 + (-4.0) ** 2) ** 0.5
+    assert res_near.point == pytest.approx((10.0 + 10.0 * scale_x, 0.0, 3.0), abs=1e-4)
+    assert res_near.clipped
+
+    far = make_target(position=(30.0, 0.0, 10.0), velocity=(2.4, 0.0, 0.0))
+    res_far = plan("ATTACK", (0.0, 0.0, 10.0), far, params)
+    assert res_far.reason == "intercept_point"
+    assert res_far.point[0] > 30.0
+    assert not res_far.clipped
+
+    measured(f"near={fmt_vec(res_near.point)}, far_x={res_far.point[0]:.2f}")
