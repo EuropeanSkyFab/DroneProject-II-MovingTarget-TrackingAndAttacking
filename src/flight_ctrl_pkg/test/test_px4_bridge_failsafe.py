@@ -7,14 +7,14 @@ import re
 import time
 from pathlib import Path
 
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, Vector3
 from launch import LaunchContext
 from px4_msgs.msg import VehicleCommand, VehicleLocalPosition, VehicleStatus
 import rclpy
 from std_msgs.msg import Empty, String
 import yaml
 
-from flight_ctrl_pkg.px4_bridge_node import Px4BridgeNode
+from flight_ctrl_pkg.px4_bridge_node import _VALID_ACTIONS, Px4BridgeNode
 
 
 class _CapturePub:
@@ -226,7 +226,7 @@ def test_speed_tiers_and_heartbeat_defaults():
             ('HOVER', 4.5),
             ('RETURN', 4.5),
             ('TAKEOFF', 4.5),
-            ('IDLE', 4.5),
+            ('PATROL', 4.5),
             ('INTERCEPT', 7.6),
             ('ATTACK', 12.4),
         ]:
@@ -291,3 +291,177 @@ def test_swarm_launch_and_script_helipad_offsets():
 
     script_text = (pkg_root / 'scripts' / 'start_px4_swarm.sh').read_text(encoding='utf-8')
     assert '"0,0,0.5,0,0,0" "0,3,0.5,0,0,0" "0,6,0.5,0,0,0"' in script_text
+
+
+def test_patrol_uses_default_tier_speed_and_gains():
+    """Verify PATROL reuses the regular non-engagement speed cap and Shadow-FF gains (R1/R2/R3)."""
+    rclpy.init()
+    node = None
+    try:
+        node, _cmds, _offboards, trajs = _setup_node(heartbeat_timeout=1.5)
+        node.current_action = 'PATROL'
+        assert math.isclose(node._select_max_speed(), node.max_step_default * 20.0, abs_tol=1e-6)
+
+        results = {}
+        for action in ('TRACK', 'PATROL', 'INTERCEPT', 'ATTACK'):
+            trajs.msgs.clear()
+            node._status_callback(
+                _make_status(VehicleStatus.ARMING_STATE_ARMED, VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+            )
+            node.flight_phase = 'AIRBORNE'
+            node.shadow_n, node.shadow_e, node.shadow_d = 0.0, 0.0, -20.0
+            node.prev_vel_cmd_ned = (0.0, 0.0, 0.0)
+            node.prev_acc_cmd_ned = (0.0, 0.0, 0.0)
+            node._reg_vel_ned_xy = (0.0, 0.0)
+            node.tgt_vel_ned = (0.0, 0.0, 0.0)
+            px, vx = 0.0, 0.0
+            node._local_pos_callback(_make_lpos(px, 0.0, -20.0, vx=vx))
+            node._target_callback(_make_target(0.0, 40.0, 20.0))
+            node._heartbeat_callback(Empty())
+            msg = String()
+            msg.data = action
+            node._action_callback(msg)
+            for _ in range(100):
+                node._control_loop()
+                sp = trajs.msgs[-1]
+                v_sp_px4 = sp.velocity[0] + 1.6 * (sp.position[0] - px)
+                vx += (v_sp_px4 - vx) * 0.2
+                px += vx * 0.02
+                node._local_pos_callback(_make_lpos(px, 0.0, -20.0, vx=vx))
+            assert len(trajs.msgs) == 100
+            results[action] = (list(trajs.msgs), vx, px)
+
+        for i in range(100):
+            p_i = results['PATROL'][0][i]
+            t_i = results['TRACK'][0][i]
+            assert list(p_i.position) == list(t_i.position)
+            assert list(p_i.velocity) == list(t_i.velocity)
+            assert list(p_i.acceleration) == list(t_i.acceleration)
+            assert math.hypot(p_i.velocity[0], p_i.velocity[1]) <= 4.5 + 1e-5
+
+        patrol_v = results['PATROL'][1]
+        intercept_v = results['INTERCEPT'][1]
+        attack_v = results['ATTACK'][1]
+        assert 4.05 <= patrol_v <= 4.5
+        assert patrol_v < intercept_v < attack_v
+
+        # Verify ATTACK -> PATROL transition snaps extended shadow lead back to real pos
+        node.shadow_n, node.shadow_e = 3.5, 0.0
+        node._local_pos_callback(_make_lpos(0.0, 0.0, -20.0, vx=10.0, vy=0.0))
+        m_pat = String()
+        m_pat.data = 'PATROL'
+        node._action_callback(m_pat)
+        assert math.isclose(node.shadow_n, 0.0, abs_tol=1e-6)
+        assert math.isclose(math.hypot(node._reg_vel_ned_xy[0], node._reg_vel_ned_xy[1]), 4.5 * 0.975, abs_tol=1e-5)
+    finally:
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+def test_action_whitelist_and_takeoff_to_hover_no_warn():
+    """Verify R4 whitelist rejects invalid strings cleanly and TAKEOFF->HOVER triggers no warning."""
+    assert _VALID_ACTIONS == frozenset({
+        'TAKEOFF',
+        'HOVER',
+        'RETURN',
+        'TRACK',
+        'INTERCEPT',
+        'ATTACK',
+        'PATROL',
+    })
+    rclpy.init()
+    node = None
+    try:
+        node, _cmds, _offboards, _trajs = _setup_node(heartbeat_timeout=1.5)
+        warnings = []
+        logger = node.get_logger()
+        orig_warn = logger.warn
+
+        def _spy_warn(msg, *args, **kwargs):
+            warnings.append(str(msg))
+            return orig_warn(msg, *args, **kwargs)
+
+        logger.warn = _spy_warn
+
+        for valid_act in ('TAKEOFF', 'HOVER'):
+            m = String()
+            m.data = valid_act
+            node._action_callback(m)
+            assert node.current_action == valid_act
+        assert len(warnings) == 0
+
+        m_atk = String()
+        m_atk.data = 'ATTACK'
+        node._action_callback(m_atk)
+        node.tgt_vel_ned = (1.5, -0.5, 0.0)
+        assert math.isclose(node._select_max_speed(), 12.4, abs_tol=1e-6)
+
+        for bad_act in ('patrol', 'PATROL ', 'PATROLx', 'RESUME_PATROL', 'IDLE', 'GROUND', ''):
+            before_len = len(warnings)
+            m_bad = String()
+            m_bad.data = bad_act
+            node._action_callback(m_bad)
+            assert len(warnings) == before_len + 1
+            assert node.current_action == 'ATTACK'
+            assert math.isclose(node._select_max_speed(), 12.4, abs_tol=1e-6)
+            assert node.tgt_vel_ned == (1.5, -0.5, 0.0)
+
+        m_patrol = String()
+        m_patrol.data = 'PATROL'
+        node._action_callback(m_patrol)
+        assert node.current_action == 'PATROL'
+        assert math.isclose(node._select_max_speed(), 4.5, abs_tol=1e-6)
+    finally:
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+def test_nonfinite_target_gimbal_and_velocity_are_guarded():
+    """Verify NaN/Inf targets, gimbal cmds, and unaligned vx/vy do not corrupt bridge outputs."""
+    rclpy.init()
+    node = None
+    try:
+        node, _cmds, _offboards, trajs = _setup_node(heartbeat_timeout=1.5)
+        node._status_callback(
+            _make_status(VehicleStatus.ARMING_STATE_ARMED, VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+        )
+        node.flight_phase = 'AIRBORNE'
+        node._local_pos_callback(_make_lpos(0.0, 0.0, -20.0, vx=float('nan'), vy=float('inf')))
+        node._target_callback(_make_target(0.0, 20.0, 20.0))
+        node._heartbeat_callback(Empty())
+
+        # NaN/Inf target must be dropped while preserving previous valid target
+        node._target_callback(_make_target(float('nan'), 10.0, 20.0))
+        assert math.isclose(node.latest_target.pose.position.y, 20.0, abs_tol=1e-6)
+
+        # NaN/Inf gimbal cmd must be rejected without corrupting yaw/pitch
+        g_ok = Vector3(x=-0.3, y=0.5, z=0.0)
+        g_bad = Vector3(x=float('inf'), y=float('nan'), z=0.0)
+        node._gimbal_callback(g_ok)
+        node._gimbal_callback(g_bad)
+        assert math.isclose(node.gimbal_target_pitch_rad, -0.3, abs_tol=1e-6)
+        assert math.isclose(node.gimbal_target_yaw_ned, 0.5, abs_tol=1e-6)
+
+        # Switching ATTACK -> PATROL and stepping with NaN vx/vy must produce finite TrajectorySetpoint
+        m_atk = String()
+        m_atk.data = 'ATTACK'
+        node._action_callback(m_atk)
+        m_pat = String()
+        m_pat.data = 'PATROL'
+        node._action_callback(m_pat)
+        assert all(math.isfinite(v) for v in node._reg_vel_ned_xy)
+
+        trajs.msgs.clear()
+        node._control_loop()
+        assert len(trajs.msgs) == 1
+        sp = trajs.msgs[0]
+        assert all(math.isfinite(v) for v in (*sp.position, *sp.velocity, *sp.acceleration))
+    finally:
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()

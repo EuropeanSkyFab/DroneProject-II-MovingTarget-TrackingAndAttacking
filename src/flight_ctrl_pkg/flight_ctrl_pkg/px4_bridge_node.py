@@ -61,6 +61,7 @@ from flight_ctrl_pkg.coord_utils import (
     ned_to_enu_pos,
     ned_to_enu_vel,
     quat_frd_ned_to_flu_enu,
+    regulate_regular_horizontal,
     slew_yaw_ned,
     versioned_px4_topic,
 )
@@ -69,6 +70,15 @@ from flight_ctrl_pkg.coord_utils import (
 _REF_STEP_HZ = 20.0
 _GIMBAL_FLAGS_WORLD_LOCK = 4.0 + 8.0 + 16.0  # ROLL_LOCK | PITCH_LOCK | YAW_LOCK
 _GIMBAL_FLAGS_HORIZON_LOCK = 4.0 + 8.0       # ROLL_LOCK | PITCH_LOCK (body-relative yaw)
+_VALID_ACTIONS = frozenset({
+    'TAKEOFF',
+    'HOVER',
+    'RETURN',
+    'TRACK',
+    'INTERCEPT',
+    'ATTACK',
+    'PATROL',
+})
 
 
 class Px4BridgeNode(Node):
@@ -248,6 +258,7 @@ class Px4BridgeNode(Node):
         self.tgt_vel_ned: tuple = (0.0, 0.0, 0.0)
         self.prev_vel_cmd_ned: tuple = (0.0, 0.0, 0.0)
         self.prev_acc_cmd_ned: tuple = (0.0, 0.0, 0.0)
+        self._reg_vel_ned_xy: tuple = (0.0, 0.0)
 
         self.current_action: str = 'HOVER'
         self.last_heartbeat_time: float = 0.0
@@ -289,16 +300,19 @@ class Px4BridgeNode(Node):
 
     # -------------------- 中枢输入回调 --------------------
     def _target_callback(self, msg: PoseStamped) -> None:
+        tx = float(msg.pose.position.x)
+        ty = float(msg.pose.position.y)
+        tz = float(msg.pose.position.z)
+        if not (math.isfinite(tx) and math.isfinite(ty) and math.isfinite(tz)):
+            self.get_logger().warn(
+                f'[{self.drone_id}] 收到非有限期望坐标，已忽略',
+                throttle_duration_sec=1.0,
+            )
+            return
         now = time.time()
         self.latest_target = copy.deepcopy(msg)
         self.last_target_time = now
-        tn, te, td = enu_to_ned_pos(
-            msg.pose.position.x,
-            msg.pose.position.y,
-            msg.pose.position.z,
-            self.offset_x,
-            self.offset_y,
-        )
+        tn, te, td = enu_to_ned_pos(tx, ty, tz, self.offset_x, self.offset_y)
         if self.prev_tgt_ned is not None:
             dt = now - self.prev_tgt_time
             jump = math.sqrt(
@@ -326,18 +340,50 @@ class Px4BridgeNode(Node):
         self.prev_tgt_time = now
 
     def _action_callback(self, msg: String) -> None:
-        if msg.data != self.current_action:
-            self.current_action = msg.data
+        action = msg.data
+        if action not in _VALID_ACTIONS:
+            self.get_logger().warn(
+                f'[{self.drone_id}] 收到未知动作 {action!r}，已忽略并保持当前动作 {self.current_action!r}',
+                throttle_duration_sec=1.0,
+            )
+            return
+        if action != self.current_action:
+            prev_action = self.current_action
+            self.current_action = action
             self.tgt_vel_ned = (0.0, 0.0, 0.0)
             self.prev_acc_cmd_ned = (0.0, 0.0, 0.0)
+            if prev_action in ('ATTACK', 'INTERCEPT') and action not in ('ATTACK', 'INTERCEPT'):
+                self.shadow_n = self.real_n
+                self.shadow_e = self.real_e
+                if self.local_pos is not None:
+                    rvn_raw, rve_raw = float(self.local_pos.vx), float(self.local_pos.vy)
+                    rvn = rvn_raw if math.isfinite(rvn_raw) else 0.0
+                    rve = rve_raw if math.isfinite(rve_raw) else 0.0
+                    r_spd = math.hypot(rvn, rve)
+                    v_cap = self.max_step_default * _REF_STEP_HZ * 0.975
+                    if r_spd > v_cap and r_spd > 1e-9:
+                        sc = v_cap / r_spd
+                        self._reg_vel_ned_xy = (rvn * sc, rve * sc)
+                    else:
+                        self._reg_vel_ned_xy = (rvn, rve)
+                else:
+                    self._reg_vel_ned_xy = (0.0, 0.0)
             self.get_logger().info(f'[{self.drone_id}] 动作切换 -> {self.current_action}')
 
     def _heartbeat_callback(self, _msg: Empty) -> None:
         self.last_heartbeat_time = time.time()
 
     def _gimbal_callback(self, msg: Vector3) -> None:
-        self.gimbal_target_pitch_rad = float(msg.x)
-        self.gimbal_target_yaw_ned = float(msg.y)
+        gx = float(msg.x)
+        gy = float(msg.y)
+        if not (math.isfinite(gx) and math.isfinite(gy)):
+            self.get_logger().warn(
+                f'[{self.drone_id}] 收到非有限云台角度指令，已忽略',
+                throttle_duration_sec=1.0,
+            )
+            return
+        self.gimbal_target_pitch_rad = gx
+        self.gimbal_target_yaw_ned = gy
         self.last_gimbal_recv_time = time.time()
 
     # -------------------- PX4 状态与诊断回调 --------------------
@@ -665,6 +711,7 @@ class Px4BridgeNode(Node):
         self.tgt_vel_ned = (0.0, 0.0, 0.0)
         self.prev_vel_cmd_ned = (0.0, 0.0, 0.0)
         self.prev_acc_cmd_ned = (0.0, 0.0, 0.0)
+        self._reg_vel_ned_xy = (0.0, 0.0)
         self.land_brake_start = None
         self.arm_tick_count = 0
         self.last_heartbeat_time = 0.0
@@ -796,6 +843,7 @@ class Px4BridgeNode(Node):
                 self.shadow_d = self.real_d
                 self.prev_vel_cmd_ned = (0.0, 0.0, 0.0)
                 self.prev_acc_cmd_ned = (0.0, 0.0, 0.0)
+                self._reg_vel_ned_xy = (0.0, 0.0)
                 self.arm_tick_count = 0
                 self.flight_phase = 'ARMING'
                 self.get_logger().info(f'[{self.drone_id}] 收到首个起飞目标，开始预流并切入 Offboard...')
@@ -918,6 +966,7 @@ class Px4BridgeNode(Node):
                 vel_ff_base = (
                     self.tgt_vel_ned if (now - self.last_target_time) < 0.35 else (0.0, 0.0, 0.0)
                 )
+                prev_shadow_xy = (self.shadow_n, self.shadow_e)
                 (self.shadow_n, self.shadow_e, self.shadow_d), vel_cmd, acc_cmd = compute_shadow_ff_accel(
                     (self.shadow_n, self.shadow_e, self.shadow_d),
                     (self.real_n, self.real_e, self.real_d),
@@ -936,6 +985,26 @@ class Px4BridgeNode(Node):
                     max_acc_hor=max_ah,
                     max_acc_vert=max_av,
                 )
+                if self.current_action not in ('ATTACK', 'INTERCEPT'):
+                    (self.shadow_n, self.shadow_e), (vc_n, vc_e), (ac_n, ac_e), self._reg_vel_ned_xy = (
+                        regulate_regular_horizontal(
+                            prev_shadow_xy,
+                            (self.real_n, self.real_e),
+                            (
+                                float(self.local_pos.vx) if math.isfinite(float(self.local_pos.vx)) else 0.0,
+                                float(self.local_pos.vy) if math.isfinite(float(self.local_pos.vy)) else 0.0,
+                            ),
+                            (tgt_n, tgt_e),
+                            (vel_cmd[0], vel_cmd[1]),
+                            self._reg_vel_ned_xy,
+                            dt=self.dt,
+                            max_speed=max_speed,
+                            max_tether=max_tether,
+                            max_acc_hor=max_ah,
+                        )
+                    )
+                    vel_cmd = (vc_n, vc_e, vel_cmd[2])
+                    acc_cmd = (ac_n, ac_e, acc_cmd[2])
                 self.prev_vel_cmd_ned = vel_cmd
                 self.prev_acc_cmd_ned = acc_cmd
 
