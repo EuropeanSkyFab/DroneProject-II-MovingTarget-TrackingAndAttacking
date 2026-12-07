@@ -321,3 +321,124 @@ def versioned_px4_topic(px4_prefix: str, base_topic: str, msg_cls) -> str:
         clean_prefix = '/' + clean_prefix
     clean_base = '/' + str(base_topic).lstrip('/')
     return f'{clean_prefix}{clean_base}{suffix}'
+
+
+def regulate_regular_horizontal(
+    prev_shadow_xy: Tuple[float, float],
+    real_xy: Tuple[float, float],
+    real_vel_xy: Tuple[float, float],
+    tgt_xy: Tuple[float, float],
+    des_vel_xy: Tuple[float, float],
+    prev_reg_vel_xy: Tuple[float, float],
+    *,
+    dt: float,
+    max_speed: float,
+    max_tether: float,
+    max_acc_hor: float,
+    cruise_scale: float = 0.975,
+    slew_tau: float = 0.38,
+    px4_pos_p: float = 1.6,
+    pos_comp_gain: float = 1.3,
+    overspeed_brake_gain: float = 0.6,
+) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
+    """
+    常规非交战档（TAKEOFF/HOVER/RETURN/TRACK/PATROL）水平速度调节与 PX4 位置环超调抑制。
+
+    设计原理：PX4 PositionControl 在 Offboard 同时启用位置与速度控制时，会在内部叠加
+    MPC_XY_P * (p_shadow - p_real) 与速度环积分。若影子点超前 0.9 m 且前馈瞬时阶跃至
+    4.5 m/s，实飞稳态/峰值会冲高到 5.0~5.5 m/s。该函数通过 S 型速度斜坡、影子同步推进
+    与前馈反补，保证 PX4 合成水平指令受控在 cruise_scale * max_speed 内，同时在低速悬停
+    段保留完整位置保持刚度。
+
+    返回: ((new_sn, new_se), (vc_n, vc_e), (ac_n, ac_e), (new_reg_vn, new_reg_ve))
+    """
+    dt_safe = max(1e-3, float(dt))
+    v_cap = max(0.1, float(max_speed) * float(cruise_scale))
+    rn, re = float(real_xy[0]), float(real_xy[1])
+    if not (math.isfinite(rn) and math.isfinite(re)):
+        return (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)
+    rvn_raw, rve_raw = float(real_vel_xy[0]), float(real_vel_xy[1])
+    rvn = rvn_raw if math.isfinite(rvn_raw) else 0.0
+    rve = rve_raw if math.isfinite(rve_raw) else 0.0
+    sn_raw, se_raw = float(prev_shadow_xy[0]), float(prev_shadow_xy[1])
+    sn = sn_raw if math.isfinite(sn_raw) else rn
+    se = se_raw if math.isfinite(se_raw) else re
+    tn_raw, te_raw = float(tgt_xy[0]), float(tgt_xy[1])
+    tn = tn_raw if math.isfinite(tn_raw) else rn
+    te = te_raw if math.isfinite(te_raw) else re
+    reg_vn_raw, reg_ve_raw = float(prev_reg_vel_xy[0]), float(prev_reg_vel_xy[1])
+    reg_vn = reg_vn_raw if math.isfinite(reg_vn_raw) else 0.0
+    reg_ve = reg_ve_raw if math.isfinite(reg_ve_raw) else 0.0
+
+    # 1. 目标速度按等效有效上限收敛
+    dvn_raw, dve_raw = float(des_vel_xy[0]), float(des_vel_xy[1])
+    dvn_tgt = dvn_raw if math.isfinite(dvn_raw) else 0.0
+    dve_tgt = dve_raw if math.isfinite(dve_raw) else 0.0
+    ds = math.hypot(dvn_tgt, dve_tgt)
+    if ds > v_cap and ds > 1e-9:
+        sc = v_cap / ds
+        dvn_tgt *= sc
+        dve_tgt *= sc
+
+    # 2. 一阶平滑 S 曲线 + 加速度限幅（拐角圆滑，减少 PX4 速度积分过冲）
+    alpha_tau = min(1.0, dt_safe / max(dt_safe, float(slew_tau)))
+    dvn = (dvn_tgt - reg_vn) * alpha_tau
+    dve = (dve_tgt - reg_ve) * alpha_tau
+    dv = math.hypot(dvn, dve)
+    max_dv = max(0.1, float(max_acc_hor) * 0.85) * dt_safe
+    if dv > max_dv and dv > 1e-9:
+        sc = max_dv / dv
+        dvn *= sc
+        dve *= sc
+
+    new_reg_vn = reg_vn + dvn
+    new_reg_ve = reg_ve + dve
+    ac_n = (new_reg_vn - reg_vn) / dt_safe
+    ac_e = (new_reg_ve - reg_ve) / dt_safe
+
+    # 3. 影子点紧随平滑参考速度推进；若仍处于高速超速（如 ATTACK->PATROL）且影子领先，则立即收回
+    real_spd = math.hypot(rvn, rve)
+    en = sn - rn
+    ee = se - re
+    if real_spd > float(max_speed) and (rvn * en + rve * ee) > 0.0:
+        sn, se = rn, re
+    else:
+        ed = math.hypot(en, ee)
+        if ed > float(max_tether) and ed > 1e-9:
+            sc = float(max_tether) / ed
+            sn = rn + en * sc
+            se = re + ee * sc
+        dn = tn - sn
+        de = te - se
+        dist = math.hypot(dn, de)
+        reg_spd = math.hypot(new_reg_vn, new_reg_ve)
+        step_len = min(float(max_speed), reg_spd) * dt_safe
+        if dist <= step_len or dist < 1e-9:
+            sn, se = tn, te
+        else:
+            sc = step_len / dist
+            sn += dn * sc
+            se += de * sc
+
+    # 4. 巡航段位置环前馈反补与总速度合成上限钳位（低速悬停保留完整位置刚度）
+    lead_n = sn - rn
+    lead_e = se - re
+    reg_spd = math.hypot(new_reg_vn, new_reg_ve)
+    comp_weight = min(1.0, reg_spd / 2.5)
+    vc_n = new_reg_vn - comp_weight * float(pos_comp_gain) * lead_n
+    vc_e = new_reg_ve - comp_weight * float(pos_comp_gain) * lead_e
+
+    if real_spd > v_cap and real_spd > 1e-9:
+        brake = (real_spd - v_cap) * float(overspeed_brake_gain)
+        vc_n -= (rvn / real_spd) * brake
+        vc_e -= (rve / real_spd) * brake
+
+    px4_n = vc_n + float(px4_pos_p) * lead_n
+    px4_e = vc_e + float(px4_pos_p) * lead_e
+    px4_spd = math.hypot(px4_n, px4_e)
+    if px4_spd > v_cap and px4_spd > 1e-9:
+        excess = px4_spd - v_cap
+        vc_n -= (px4_n / px4_spd) * excess
+        vc_e -= (px4_e / px4_spd) * excess
+
+    return (sn, se), (vc_n, vc_e), (ac_n, ac_e), (new_reg_vn, new_reg_ve)

@@ -8,6 +8,7 @@ from flight_ctrl_pkg.coord_utils import (
     compute_gimbal_pitch_ned,
     compute_shadow_and_ff,
     compute_shadow_ff_accel,
+    regulate_regular_horizontal,
     compute_yawspeed_ned,
     enu_to_ned_pos,
     ned_to_enu_pos,
@@ -265,3 +266,72 @@ def test_default_track_45ms_shadow_ff_accel():
     assert math.hypot(sh_far[0], sh_far[1]) <= 0.9 + 1e-6
     assert math.isclose(math.hypot(vel_far[0], vel_far[1]), 4.5, abs_tol=1e-6)
     assert math.hypot(acc_far[0], acc_far[1]) <= 5.0 + 1e-6
+
+
+def test_regulate_regular_horizontal_bounds_px4_loop_and_overspeed():
+    # Starting from rest toward 40 m target: S-curve ramps velocity smoothly and keeps PX4 P+V <= 4.3875 m/s
+    sh = (0.0, 0.0)
+    reg_v = (0.0, 0.0)
+    for _ in range(150):
+        sh, vc, ac, reg_v = regulate_regular_horizontal(
+            sh,
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (40.0, 0.0),
+            (4.5, 0.0),
+            reg_v,
+            dt=0.02,
+            max_speed=4.5,
+            max_tether=0.9,
+            max_acc_hor=5.0,
+        )
+        assert math.hypot(ac[0], ac[1]) <= 5.0 + 1e-6
+        assert math.hypot(vc[0] + 1.6 * sh[0], vc[1] + 1.6 * sh[1]) <= 4.5 * 0.975 + 1e-5
+
+    # If overspeeding after ATTACK->PATROL with forward shadow lead, pulls shadow back to real pos
+    sh_ov, vc_ov, _, _ = regulate_regular_horizontal(
+        (10.8, 0.0),
+        (10.0, 0.0),
+        (10.0, 0.0),
+        (50.0, 0.0),
+        (4.5, 0.0),
+        (4.3875, 0.0),
+        dt=0.02,
+        max_speed=4.5,
+        max_tether=0.9,
+        max_acc_hor=5.0,
+    )
+    assert sh_ov == (10.0, 0.0)
+    assert vc_ov[0] < 4.3875
+
+    # At near-zero hover speed, preserves full PX4 position gain without subtraction
+    sh_h, vc_h, _, _ = regulate_regular_horizontal(
+        (0.15, 0.0),
+        (0.0, 0.0),
+        (0.0, 0.0),
+        (0.15, 0.0),
+        (0.0, 0.0),
+        (0.0, 0.0),
+        dt=0.02,
+        max_speed=4.5,
+        max_tether=0.9,
+        max_acc_hor=5.0,
+    )
+    assert sh_h == (0.15, 0.0)
+    assert math.hypot(vc_h[0], vc_h[1]) <= 1e-6
+
+
+def test_regulate_regular_horizontal_sanitizes_nonfinite_inputs():
+    sh, vc, ac, rv = regulate_regular_horizontal(
+        (float('nan'), 1.0),
+        (2.0, 3.0),
+        (float('nan'), float('inf')),
+        (10.0, 3.0),
+        (4.5, 0.0),
+        (float('nan'), 0.0),
+        dt=0.02,
+        max_speed=4.5,
+        max_tether=0.9,
+        max_acc_hor=5.0,
+    )
+    assert all(math.isfinite(v) for v in (*sh, *vc, *ac, *rv))
