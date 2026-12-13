@@ -71,8 +71,9 @@ def load_px4_params(path):
 
 class Config:
     def __init__(self, drones, px4_dir, log_dir, agent_port, use_agent, use_ns, pose_step,
-                 params_file=None, standalone=False, gz_world="default", gz_world_file=None,
-                 gz_keep_display=False, init_pose_z=0.5, model_uri="x500"):
+                 params_file=None, standalone=True, gz_world="default", gz_world_file=None,
+                 gz_keep_display=False, init_pose_z=0.5, model_uri="x500",
+                 gz_uri="x500_down_cam", px4_ready_timeout=30.0):
         self.drones = drones
         self.px4_dir = os.path.abspath(os.path.expanduser(px4_dir))
         self.log_dir = os.path.abspath(os.path.expanduser(log_dir))
@@ -89,7 +90,13 @@ class Config:
                               if gz_world_file else None)
         self.gz_keep_display = gz_keep_display
         self.init_pose_z = init_pose_z
-        self.model_uri = model_uri
+        self.model_uri = model_uri          # 给 PX4 的机型 id（保持 x500）
+        # 给 Gazebo 的实体模型：带相机/云台的变体。实体名会成为 <gz_uri>_<i>，
+        # 必须与桥接 launch 里 camera_relay 的 gz_model 参数一致
+        # （x500_down_cam_0/1/2），否则中继取不到图像。
+        self.gz_uri = gz_uri or model_uri
+        # 每架 PX4 等「预检通过 Ready for takeoff」的最长时间（秒）
+        self.px4_ready_timeout = float(px4_ready_timeout)
 
     @property
     def px4_bin(self):
@@ -329,15 +336,33 @@ class SwarmRunner:
     def _start_gz(self):
         """standalone：由启动器自己起唯一的 Gazebo 世界。"""
         c = self.cfg
-        world_file = c.gz_world_file or os.path.join(
-            c.px4_dir, "Tools/simulation/gz/worlds", f"{c.gz_world}.sdf")
+        world_file = c.gz_world_file
+        if not world_file:
+            # 依次找：桥接包源码 -> 桥接包 install -> PX4 自带世界。
+            # arena 世界只在桥接包里，PX4 目录里没有，所以不能只找 PX4。
+            repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            candidates = [
+                os.path.join(repo, "src", "flight_ctrl_pkg", "sim", "worlds", f"{c.gz_world}.sdf"),
+                os.path.join(repo, "install", "flight_ctrl_pkg", "share",
+                             "flight_ctrl_pkg", "sim", "worlds", f"{c.gz_world}.sdf"),
+                os.path.join(c.px4_dir, "Tools/simulation/gz", "worlds", f"{c.gz_world}.sdf"),
+            ]
+            world_file = next((p for p in candidates if os.path.isfile(p)), candidates[0])
         if not os.path.isfile(world_file):
             self.emit("status", f"✘ 找不到世界文件：{world_file}")
             return False
 
         env = self._gz_env()
-        self.emit("status", f"启动 Gazebo（standalone）：{os.path.basename(world_file)}")
-        self.gz_proc = Managed("gazebo", ["gz", "sim", "-r", "-s", world_file], env,
+        # -s 只起 server（无三维界面）；带 GUI 时不能加 -s。
+        # 默认保留 DISPLAY -> 起带界面的 Gazebo；--gz-headless 才退化为纯 server。
+        gz_args = ["gz", "sim", "-r"]
+        if not c.gz_keep_display:
+            gz_args.append("-s")
+        gz_args.append(world_file)
+        mode_desc = "带界面" if c.gz_keep_display else "无头(server only)"
+        self.emit("status",
+                  f"启动 Gazebo（standalone，{mode_desc}）：{os.path.basename(world_file)}")
+        self.gz_proc = Managed("gazebo", gz_args, env,
                                c.px4_dir, os.path.join(c.log_dir, "gazebo.log"),
                                self.emit, quiet=True)
         self.our_gz = {self.gz_proc.proc.pid}
@@ -356,10 +381,10 @@ class SwarmRunner:
     def _create_model(self, i, pose):
         """在 Gazebo 世界里生成第 i 个机型，名字必须是 x500_<i>。"""
         c = self.cfg
-        name = f"{c.model_uri}_{i}"
+        name = f"{c.gz_uri}_{i}"
         req = ('name: "%s", allow_renaming: false, sdf: "<sdf version=\'1.9\'>'
                '<include><uri>model://%s</uri><pose>%s</pose></include></sdf>"'
-               % (name, c.model_uri, pose))
+               % (name, c.gz_uri, pose))
         r = subprocess.run(
             ["gz", "service", "-s", f"/world/{c.gz_world}/create",
              "--reqtype", "gz.msgs.EntityFactory", "--reptype", "gz.msgs.Boolean",
@@ -371,31 +396,157 @@ class SwarmRunner:
                           f"# 生成模型 {name} @({pose}) -> " + ("成功" if ok else f"失败 {out.strip()[:100]}")))
         return ok
 
+    def _px4_log_path(self, i):
+        return os.path.join(self.cfg.log_dir, f"px4_drone_{i + 1}.log")
+
+    def _read_px4_log(self, i):
+        try:
+            with open(self._px4_log_path(i), "r", encoding="utf-8", errors="ignore") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def _wait_px4_ready(self, i, timeout=None):
+        """等这架 PX4 打印 "Ready for takeoff!"（= EKF 航向已对齐 + 预检通过）。
+
+        2026-12-08 加：三架 PX4 几乎同时启动时，个别实例会在磁力计就绪前完成
+        EKF 初始化，卡在 "no heading reference"，导致 xy_valid=false、桥接不发
+        /state（表现为该机"断联"）。改为一架一架等就绪再起下一架。
+        """
+        c = self.cfg
+        name = f"drone_{i + 1}"
+        timeout = c.px4_ready_timeout if timeout is None else timeout
+        t0 = time.time()
+        last_report = 0.0
+        while time.time() - t0 < timeout and not self._stop_flag.is_set():
+            txt = self._read_px4_log(i)
+            if "Ready for takeoff" in txt:
+                self.emit("log", (name, f"# 预检通过（{time.time() - t0:.1f}s），EKF 已对齐"))
+                return True
+            if time.time() - last_report >= 6.0:
+                last_report = time.time()
+                if "no heading reference" in txt:
+                    self.emit("log", (name, "# 磁力计/航向未就绪，继续等待…"))
+                elif "Strong magnetic interference" in txt:
+                    self.emit("log", (name, "# 磁力计干扰告警，继续等待…"))
+            time.sleep(1.0)
+        return False
+
+    def _clear_instance_params(self, i):
+        """清掉该实例的 PX4 参数缓存（含磁力计校准），返回被删除的文件名列表。
+
+        背景（2026-12-08 实测）：PX4 每个实例的参数按 `-i` 编号分开存在
+        `build/px4_sitl_default/rootfs/<i>/parameters.bson`。某次运行若把
+        CAL_MAG0_* 写坏，该实例以后每次启动都会报 "Strong magnetic
+        interference" / "no heading reference"，EKF 航向对不齐 →
+        xy_valid=false → 桥接不发 /state（表现为某架"断联"）。
+        删掉后 PX4 用默认值重建，我们的 PX4_PARAM_* 注入不受影响。
+        """
+        rootfs = os.path.join(self.cfg.px4_dir, "build", "px4_sitl_default",
+                              "rootfs", str(i))
+        removed = []
+        for name in ("parameters.bson", "parameters_backup.bson"):
+            p = os.path.join(rootfs, name)
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+                    removed.append(name)
+            except OSError:
+                pass
+        return removed
+
+    def _start_px4_checked(self, i, env):
+        """起一架 PX4 并等就绪；未就绪则重启该实例一次。"""
+        name = f"drone_{i + 1}"
+        m = self._spawn_px4(i, env)
+        if m is None:
+            return None
+        if self._wait_px4_ready(i):
+            return m
+
+        # 未就绪：重启该实例（只重试一次），避免一架坏掉拖垮整轮联调
+        self.emit("status", f"⚠ {name} 预检未通过，重启该实例一次…")
+        try:
+            m.stop()
+        except Exception:
+            pass
+        if m in self.children:
+            self.children.remove(m)
+        time.sleep(2.0)
+        if self._stop_flag.is_set():
+            return None
+
+        m = self._spawn_px4(i, env)
+        if m is None:
+            return None
+        if self._wait_px4_ready(i):
+            self.emit("status", f"✔ {name} 重启后预检通过")
+            return m
+        txt = self._read_px4_log(i)
+        magnetic_issue = ("Strong magnetic interference" in txt
+                          or "no heading reference" in txt)
+        if magnetic_issue:
+            # 磁力计相关：几乎都是该实例的陈旧参数缓存，清掉再试一次
+            removed = self._clear_instance_params(i)
+            if removed:
+                self.emit("status",
+                          f"⚠ {name} 磁力计航向异常，已清除陈旧参数缓存 "
+                          f"({', '.join(removed)})，再重启一次…")
+                try:
+                    m.stop()
+                except Exception:
+                    pass
+                if m in self.children:
+                    self.children.remove(m)
+                time.sleep(2.0)
+                if self._stop_flag.is_set():
+                    return None
+                m = self._spawn_px4(i, env)
+                if m is None:
+                    return None
+                if self._wait_px4_ready(i):
+                    self.emit("status", f"✔ {name} 清参数后预检通过")
+                    return m
+
+        self.emit("status",
+                  f"⚠ {name} 仍未就绪（EKF 航向未对齐），该机会没有 /state；"
+                  f"可手动删除 build/px4_sitl_default/rootfs/{i}/parameters*.bson 后重开")
+        return m
+
     def _launch_standalone(self):
         """确定性模式：一个 Gazebo + 三个模型建在同一世界 + 三架 PX4 只做桥接。
 
-        初始坐标与原生模式保持一致：x=0，y = pose_step*i（默认 0/3/6，与停机坪 H1/H2/H3 对齐），z = init_pose_z（默认 0.5）。
+        启动顺序（2026-12-08 调整，避免 EKF 启动竞态）：
+          1. 先把三个模型全部建好，等传感器开始出数；
+          2. 再逐架启动 PX4，每架都等到"预检通过"才起下一架。
+        初始坐标与原生模式保持一致：x=0，y = pose_step*i（默认 0/3/6），z = init_pose_z。
         """
         c = self.cfg
         if not self._start_gz():
             return
-        world_ok = True
+
+        # ---- 阶段 1：建全部模型 ----
         for i in range(c.drones):
-            if self._stop_flag.is_set() or not world_ok:
-                break
+            if self._stop_flag.is_set():
+                return
             pose = f"{0:g} {c.pose_step * i:g} {c.init_pose_z:g} 0 0 0"
             if not self._create_model(i, pose):
-                self.emit("status", f"✘ 模型 {c.model_uri}_{i} 创建失败，停止后续启动")
-                break
-            time.sleep(1.5)
+                self.emit("status", f"✘ 模型 {c.gz_uri}_{i} 创建失败，停止后续启动")
+                return
+            time.sleep(1.2)
 
+        # ---- 阶段 2：等传感器/渲染起来，再逐架起 PX4 ----
+        time.sleep(2.5)
+        for i in range(c.drones):
+            if self._stop_flag.is_set():
+                return
             env = self._drone_env(i)
             env["PX4_GZ_STANDALONE"] = "1"
-            env["PX4_GZ_MODEL_NAME"] = f"{c.model_uri}_{i}"
+            env["PX4_GZ_MODEL_NAME"] = f"{c.gz_uri}_{i}"
             env["PX4_GZ_WORLD"] = c.gz_world
-            if self._spawn_px4(i, env) is None:
+            if self._start_px4_checked(i, env) is None:
                 break
-            time.sleep(2)
+            time.sleep(1.5)
 
     def _post_check(self):
         c = self.cfg
@@ -502,7 +653,7 @@ class SimGUI:
         self.btn_check.pack(side="left", padx=4)
 
         self.var_standalone = tk.BooleanVar(value=self.cfg.standalone)
-        tk.Checkbutton(top, text="standalone（单 Gazebo）",
+        tk.Checkbutton(top, text="standalone（单 Gazebo，带相机/云台）",
                        variable=self.var_standalone,
                        bg=self.BG, fg=self.FG, selectcolor="#4a4a4a",
                        activebackground=self.BG, activeforeground="#ffffff",
@@ -687,24 +838,39 @@ def main():
                     default="~/ros2_ws/src/flight_ctrl_pkg/scripts/px4-rc.params",
                     help="PX4 参数文件，会被转成 PX4_PARAM_* 环境变量注入（默认 flight_ctrl_pkg 里的那份）")
     ap.add_argument("--no-params", action="store_true", help="不注入 PX4 参数（预检大概率过不了）")
-    ap.add_argument("--standalone", action="store_true",
-                    help="确定性模式：启动器自己起唯一一个 Gazebo，三架 PX4 只做桥接，"
-                         "模型由 gz 服务建到同一世界（避免多世界竞态）")
-    ap.add_argument("--gz-world", default="default", help="Gazebo 世界名（standalone 用），默认 default")
-    ap.add_argument("--gz-world-file", default=None, help="世界文件路径（默认 PX4 的 worlds/<世界名>.sdf）")
+    ap.add_argument("--standalone", action="store_true", default=True,
+                    help="(默认即此模式) 启动器自己起唯一一个 Gazebo，三架 PX4 只做桥接；"
+                         "只有该模式才会生成带相机/云台的 x500_down_cam 模型")
+    ap.add_argument("--native", action="store_true",
+                    help="原生模式：PX4 自己拉起 Gazebo 与 x500 模型（无相机、无云台）")
+    ap.add_argument("--gz-world", default="moving_target_arena",
+                    help="Gazebo 世界名（standalone 用），默认 moving_target_arena"
+                         "（相机需要该世界的 sensors-system）")
+    ap.add_argument("--gz-world-file", default=None,
+                    help="世界文件路径（默认依次找桥接包 sim/worlds 与 PX4 worlds）")
+    ap.add_argument("--gz-headless", action="store_true",
+                    help="无头运行（关闭 DISPLAY）。注意：关闭后相机传感器无法出图")
+    # 兼容旧参数：默认即保留 DISPLAY，显式传它也不报错
     ap.add_argument("--gz-keep-display", action="store_true",
-                    help="启动 Gazebo 时保留 DISPLAY（默认剥掉，与学长脚本一致）")
+                    help="(兼容保留) 保留 DISPLAY，现在默认就保留")
     ap.add_argument("--init-z", type=float, default=0.5, help="初始高度（米），默认 0.5")
+    ap.add_argument("--px4-ready-timeout", type=float, default=30.0,
+                    help="每架 PX4 等待预检通过（Ready for takeoff）的最长秒数，默认 30")
+    ap.add_argument("--gz-uri", default="x500_down_cam",
+                    help="Gazebo 实体使用的模型（默认 x500_down_cam，带下视相机与三轴云台；"
+                         "传 x500 则不挂相机）")
     args = ap.parse_args()
 
     cfg = Config(args.drones, args.px4_dir, args.log_dir, args.agent_port,
                  not args.no_agent, not args.no_ns, args.pose_step,
                  params_file=None if args.no_params else args.params_file,
-                 standalone=args.standalone,
+                 standalone=not args.native,
                  gz_world=args.gz_world,
                  gz_world_file=args.gz_world_file,
-                 gz_keep_display=args.gz_keep_display,
-                 init_pose_z=args.init_z)
+                 gz_keep_display=not args.gz_headless,
+                 init_pose_z=args.init_z,
+                 gz_uri=args.gz_uri,
+                 px4_ready_timeout=args.px4_ready_timeout)
 
     if args.check:
         runner = SwarmRunner(cfg, lambda k, p: None)

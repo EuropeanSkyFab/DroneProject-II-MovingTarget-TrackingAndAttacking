@@ -216,13 +216,24 @@ class GroundStationGUI:
         right_frame.grid_columnconfigure(1, weight=1, uniform="col")
 
         monitors = [
-            {"id": "bridge",   "title": "桥接模块", "default": "/home/europeanskyfab/ros2_ws/src/flight_ctrl_pkg/launch/flight_ctrl_swarm.launch.py", "row": 0, "col": 0},
-            {"id": "vision",   "title": "视觉模块", "default": "/home/europeanskyfab/ros2_ws/src/vision_pkg/launch/vision_node.launch.py", "row": 0, "col": 1},
-            {"id": "planning", "title": "规划模块", "default": "mock_plan_node.py", "row": 1, "col": 0},
-            {"id": "center",   "title": "中枢模块", "default": "/home/europeanskyfab/ros2_ws/src/center_node_pkg/launch/center_node.launch.py", "row": 1, "col": 1},
+            # args：launch 文件启动时追加的参数（ros2 launch pkg file arg:=value ...）
+            # 桥接默认开云台中继，这样三机 GUI 直连联调时云台相机也能出图。
+            {"id": "bridge",   "title": "桥接模块",
+             "default": "/home/europeanskyfab/ros2_ws/src/flight_ctrl_pkg/launch/flight_ctrl_swarm.launch.py",
+             "args": "enable_gimbal_cam_relay:=true", "row": 0, "col": 0},
+            {"id": "vision",   "title": "视觉模块",
+             "default": "/home/europeanskyfab/ros2_ws/src/vision_pkg/launch/vision_node.launch.py",
+             "args": "", "row": 0, "col": 1},
+            {"id": "planning", "title": "规划模块",
+             "default": "/home/europeanskyfab/ros2_ws/src/algorithm_pkg/launch/algorithm.launch.py",
+             "args": "", "row": 1, "col": 0},
+            {"id": "center",   "title": "中枢模块",
+             "default": "/home/europeanskyfab/ros2_ws/src/center_node_pkg/launch/center_node.launch.py",
+             "args": "", "row": 1, "col": 1},
         ]
 
         self.monitor_vars = {}
+        self.monitor_args = {}
         self.monitor_txts = {}
         self.processes = {}
         self.log_queues = {}
@@ -255,6 +266,7 @@ class GroundStationGUI:
             # 路径显示/选择
             var = tk.StringVar(value=m["default"])
             self.monitor_vars[m["id"]] = var
+            self.monitor_args[m["id"]] = m.get("args", "")
             
             entry_path = tk.Entry(top_bar, textvariable=var, width=12, state="readonly", bg="#4a4a4a", fg="white", font=("Consolas", 9))
             entry_path.pack(side="right", padx=2)
@@ -386,6 +398,10 @@ class GroundStationGUI:
                     # 获取 launch 文件名
                     launch_file = os.path.basename(script_path)
                     cmd = ["ros2", "launch", pkg_name, launch_file]
+                    extra_args = str(self.monitor_args.get(m_id, "") or "").split()
+                    if extra_args:
+                        cmd += extra_args
+                        self.append_log(m_id, f"--- 追加参数: {' '.join(extra_args)} ---\n")
                 except ValueError:
                     self.append_log(m_id, "❌ 无法解析包名，请确保 launch 文件在 src/<pkg_name>/launch/ 目录下\n")
                     return

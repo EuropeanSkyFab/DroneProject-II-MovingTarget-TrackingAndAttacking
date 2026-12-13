@@ -196,6 +196,10 @@ class CenterNode(Node):
         self.PATROL_WP_TOL = 2.0
         self.PATROL_DWELL = 2.0
         self.PATROL_MIN_SEP = 14.0
+        # 子区边界缓冲：子区是首尾相接的，若不留空隙，相邻两机的采样点可能
+        # 落在同一条边界上（实测出现过 2.9 m 间距，落在 6 m 危险圈内）。
+        # 对每条含邻居的边界让出该距离，相邻子区之间因此留出 2×8 = 16 m。
+        self.PATROL_BAND_MARGIN = 8.0
         self._patrol_wp = {}          # {drone_id: (x, y, z)}
         self._patrol_reach_t = {}     # {drone_id: 到达航点时刻}
         self._patrol_log_t = {}       # {drone_id: 上次状态行时刻}
@@ -349,27 +353,33 @@ class CenterNode(Node):
         return self._avoid_active.get(key, False)
 
     # 重捕获队形分配算法
-    def _recapture_formation_target(self, drone_id, my_state, plan_point):
+    def _recapture_formation_target(self, drone_id, my_state, plan_point, apex_id=None):
         """重捕获阶段的阵位分配。
         与避障算法共用同一套优先级：``swarm_config`` 索引越小权限越高。
-          - 索引 0（最高权限）：直接飞规划点，作为队形顶点
+          - 顶点机（默认最高权限机，可用 ``apex_id`` 指定）：直接飞规划点
           - 其余机：落在顶点后方的等边三角两翼，边长 RECAPTURE_SPACING
-        追击方向 u 取「最高权限机当前位置 → 规划点」；领机状态缺失或距离
-        过近（< 1 m）时退回本机位置，再退回 +x，保证方向始终有定义。
+        追击方向 u 取「顶点机当前位置 → 规划点」；顶点状态缺失或距离过近
+        （< 1 m）时退回本机位置，再退回 +x，保证方向始终有定义。
+
+        ★ 2026-12-13 修 P-8：``plan_point`` 必须是**顶点机的规划点**。
+          规划包对每架机是各自出点的（各自从自己当前位置步进 0.225 m），
+          若把各机自己的点传进来，两翼会在"自己的点"上再后退 12.1 m，
+          形成双重后退——实测三机间距 23.8 / 16.3 / 7.6 m，队形不成立。
         """
         if plan_point is None:
             return None
         if len(self.swarm_config) < 2:
             return plan_point
 
-        idx = self.swarm_config.index(drone_id) if drone_id in self.swarm_config else 0
-        if idx == 0:
+        apex = apex_id if apex_id in self.swarm_config else self.swarm_config[0]
+        idx = self.swarm_config.index(drone_id) if drone_id in self.swarm_config else 1
+        if drone_id == apex:
             return plan_point
 
         px = plan_point.pose.position.x
         py = plan_point.pose.position.y
 
-        leader_state = self.drone_states.get(self.swarm_config[0])
+        leader_state = self.drone_states.get(apex)
         ref = leader_state if leader_state is not None else my_state
         ux, uy = 1.0, 0.0
         if ref is not None:
@@ -414,9 +424,32 @@ class CenterNode(Node):
         y1 = y0 + band
         return (cx - half, cx + half, y0, y1)
 
+    def _patrol_sample_span(self, drone_id):
+        """本机可用的采样范围（子区 + 边界缓冲），返回 (x0, x1, y0, y1)。
+
+        子区是首尾相接的，只有"有邻居的那一侧"需要让出 PATROL_BAND_MARGIN；
+        区域最外侧边界（没有邻居）保持原样，避免无谓缩小搜索面积。
+        """
+        x0, x1, y0, y1 = self._patrol_subarea(drone_id)
+
+        patrolling = [d for d in self.swarm_config
+                      if self.drone_modes.get(d) == "PATROL"]
+        if drone_id not in patrolling or len(patrolling) < 2:
+            return x0, x1, y0, y1
+
+        n = len(patrolling)
+        idx = patrolling.index(drone_id)
+        lo = y0 + (self.PATROL_BAND_MARGIN if idx > 0 else 0.0)
+        hi = y1 - (self.PATROL_BAND_MARGIN if idx < n - 1 else 0.0)
+
+        if hi - lo < 2.0:          # 子区被缓冲挤窄：退化为中心线附近的小带
+            mid = (y0 + y1) / 2.0
+            lo, hi = mid - 1.0, mid + 1.0
+        return x0, x1, lo, hi
+
     def _sample_patrol_point(self, drone_id, tries=20):
         """在本机子区内采样航点；尽量与其它飞机保持 PATROL_MIN_SEP。"""
-        x0, x1, y0, y1 = self._patrol_subarea(drone_id)
+        x0, x1, y0, y1 = self._patrol_sample_span(drone_id)
         best, best_sep = None, -1.0
         for _ in range(max(1, tries)):
             x = random.uniform(x0, x1)
@@ -467,7 +500,7 @@ class CenterNode(Node):
         last_log = self._patrol_log_t.get(drone_id, 0.0)
         if now - last_log >= 5.0:
             self._patrol_log_t[drone_id] = now
-            x0, x1, y0, y1 = self._patrol_subarea(drone_id)
+            x0, x1, y0, y1 = self._patrol_sample_span(drone_id)
             dist = math.hypot(wp[0] - pos.x, wp[1] - pos.y)
             self.get_logger().info(
                 f"{drone_id} 巡逻中 目标({wp[0]:.1f}, {wp[1]:.1f}) "
@@ -1012,8 +1045,19 @@ class CenterNode(Node):
                 if using_vision:
                     target = self.latest_vision_target
                 else:
-                    # 重捕获：按阵位分配（领机直飞规划点，其余保持 14 m 间距）
-                    target = self._recapture_formation_target(drone_id, my_state, my_plan)
+                    # 重捕获：队形顶点必须用【领机规划点】。
+                    # 取"当前处于 TRACK 的最高权限机"的规划点作为公共顶点；
+                    # 取不到才回退本机自己的规划点（单机 TRACK 时就是自己的点）。
+                    anchor, apex = my_plan, None
+                    for _did in self.swarm_config:
+                        if self.drone_modes.get(_did) != "TRACK":
+                            continue
+                        _p = self.latest_plan_targets.get(_did)
+                        if _p is not None:
+                            anchor, apex = _p, _did
+                            break
+                    target = self._recapture_formation_target(
+                        drone_id, my_state, anchor, apex)
                 
                 if target is not None and my_state is not None:
                     # 必须深拷贝，防止污染全局/字典变量

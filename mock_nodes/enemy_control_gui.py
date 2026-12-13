@@ -901,7 +901,7 @@ class EnemyGUI:
 
     def on_check(self):
         gz_ok = subprocess.run(["pgrep", "-f", "gz sim"], capture_output=True).returncode == 0
-        world = self.var_world.get().strip() or "default"
+        world = self.var_world.get().strip() or "moving_target_arena"
         worlds = self.backend.list_worlds()
         world_ok = world in worlds
 
@@ -1032,8 +1032,8 @@ class EnemyGUI:
 
 def build_parser():
     ap = argparse.ArgumentParser(description="敌机控制台（生成/位姿/起降/漫游/脱靶量）")
-    ap.add_argument("--world", default="default",
-                    help="Gazebo 世界名（三机启动器用的是 default）")
+    ap.add_argument("--world", default="moving_target_arena",
+                    help="Gazebo 世界名（改装配方用的 arena 世界，含 sensors-system）")
     ap.add_argument("--model", default="red_moving_target", help="敌机在世界里的实体名")
     ap.add_argument("--enemy-model", default="px4vision",
                     help="用哪个四旋翼的外形（PX4 的 model:// 名：px4vision / x500 / omnicopter 等）")
