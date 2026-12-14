@@ -158,7 +158,7 @@ def pixel_to_world_cov(u, v, camera_info_k, drone_position, drone_quaternion,
 
 
 def pixel_size_to_world(u, v, w_px, camera_info_k, drone_position, drone_quaternion,
-                        R_bc, target_real_width):
+                        R_bc, target_real_width, max_distance=200.0):
     """
     已知目标真实宽度时的单目测距定位（不依赖地面平面假设，空中目标可用）。
 
@@ -172,9 +172,10 @@ def pixel_size_to_world(u, v, w_px, camera_info_k, drone_position, drone_quatern
         u, v              : 目标中心像素坐标
         w_px              : 目标在图像中的像素宽度（包围盒宽）
         target_real_width : 目标真实宽度（米），需事先标定/约定
+        max_distance      : 测距结果上限（米），超出即视为不可靠返回 None（P1 防御）
         其余参数同 pixel_to_world
 
-    返回 (x, y, z) 世界系坐标；参数无效（w_px<=0、fx 无效、宽度未设置）返回 None。
+    返回 (x, y, z) 世界系坐标；参数无效（w_px<=0、fx 无效、宽度未设置、距离超限）返回 None。
     """
     if target_real_width <= 0.0 or w_px <= 0.0:
         return None
@@ -192,6 +193,9 @@ def pixel_size_to_world(u, v, w_px, camera_info_k, drone_position, drone_quatern
     d_world = d_world / d_norm
 
     distance = fx * target_real_width / w_px
+    if distance <= 0.0 or distance > max_distance:
+        # 距离超出合理量程（极小框/参数异常），拒绝发布错误点
+        return None
     p = np.array(drone_position, dtype=float) + distance * d_world
     if not np.all(np.isfinite(p)):
         return None
