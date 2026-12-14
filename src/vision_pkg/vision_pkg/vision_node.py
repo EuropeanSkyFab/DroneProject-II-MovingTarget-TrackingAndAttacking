@@ -44,6 +44,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.parameter import Parameter
 
 from sensor_msgs.msg import Image, CameraInfo
 from nav_msgs.msg import Odometry
@@ -82,6 +83,8 @@ class VisionNode(Node):
         self.declare_parameter('hsv_lower2', [170, 120, 70])
         self.declare_parameter('hsv_upper2', [180, 255, 255])
         self.declare_parameter('min_area', 200)
+        self.declare_parameter('min_box_px', 8)             # 尺寸估距最小像素框宽防护（P1）
+        self.declare_parameter('detector_ready', True)      # 检测器就绪状态（P2 可查）
         # YOLO 配置
         self.declare_parameter('yolo_model_path', 'yolov8n.pt')
         self.declare_parameter('yolo_conf', 0.4)
@@ -97,6 +100,7 @@ class VisionNode(Node):
         self.frame_skip = p('process_every_n_frames').value
         self.distance_mode = p('distance_mode').value
         self.target_real_width = p('target_real_width').value
+        self.min_box_px = p('min_box_px').value
         self.publish_legacy = bool(p('publish_legacy').value)
         self.cov_topic = str(p('cov_topic').value)
         self.legacy_topic = str(p('legacy_topic').value)
@@ -105,12 +109,15 @@ class VisionNode(Node):
 
         # ------------------------------ 检测器（全集群单实例） ------------------------------
         detector_type = p('detector_type').value
+        self.detector_ready = True
         if detector_type == 'yolo':
             self.detector = YoloDetector(
                 model_path=p('yolo_model_path').value,
                 conf_thres=p('yolo_conf').value,
                 target_class=p('yolo_target_class').value)
             if not self.detector.available:
+                self.detector_ready = False
+                self.set_parameters([Parameter('detector_ready', value=False)])
                 self.get_logger().error(
                     'YOLO 初始化失败（未安装 ultralytics 或模型路径错误），'
                     '节点将收图但不产出。可改用 -p detector_type:=color')
@@ -163,6 +170,15 @@ class VisionNode(Node):
 
         self.get_logger().info(
             f'vision_node 已启动：集群 {self.drone_ids}，发布 {self.cov_topic}；旧话题 {self.legacy_topic} publish_legacy={self.publish_legacy}')
+
+        # P2：检测器健康检查，不可用时定期重复告警（避免『坏了』与『无目标』无法区分）
+        self.create_timer(30.0, self._detector_health_check)
+
+    def _detector_health_check(self):
+        if not self.detector_ready:
+            self.get_logger().error(
+                '检测器仍不可用（YOLO 未就绪）：节点持续收图但不产出。'
+                '请检查 ultralytics 安装与 yolo_model_path，或改用 detector_type:=color')
 
     # ------------------------------ 回调工厂（闭包绑定 drone_id） ------------------------------
     def _make_image_cb(self, drone_id):
@@ -218,6 +234,13 @@ class VisionNode(Node):
                 f'[{drone_id}] 等待无人机位姿 /state ...', throttle_duration_sec=2.0)
             return
 
+        # 0) 图像合法性检查（P0 修复：零尺寸/空数据会击穿 cv2.cvtColor 的断言，使整个节点退出）
+        if image_msg.width <= 0 or image_msg.height <= 0 or not image_msg.data:
+            self.get_logger().error(
+                f'[{drone_id}] 收到非法图像 {image_msg.width}x{image_msg.height}，丢弃',
+                throttle_duration_sec=2.0)
+            return
+
         # 1) ROS Image -> OpenCV BGR
         try:
             cv_image = self.bridge.imgmsg_to_cv2(image_msg, desired_encoding='bgr8')
@@ -227,7 +250,13 @@ class VisionNode(Node):
 
         # 2) 2D 检测（主从切换：这路没目标就直接返回，等下一路）
         #    detect_with_size 额外给出像素宽度，供"尺寸估距"模式使用
-        result = self.detector.detect_with_size(cv_image)
+        #    P0 修复：检测调用整体包 try，单帧异常只丢这一帧，不影响节点存活
+        try:
+            result = self.detector.detect_with_size(cv_image)
+        except Exception as e:
+            self.get_logger().error(
+                f'[{drone_id}] 检测异常，已跳过该帧: {e}', throttle_duration_sec=2.0)
+            return
         if result is None:
             self.get_logger().info(f'[{drone_id}] 画面无目标', throttle_duration_sec=5.0)
             return
@@ -243,6 +272,12 @@ class VisionNode(Node):
                     or (self.distance_mode == 'auto' and self.target_real_width > 0.0))
         confidence = 1.0
         if use_size and w_px > 0.0:
+            # P1 修复：极小框会让 d=fx*W/w_px 发散，配合朝下相机得到『地下』目标点，直接丢弃
+            if w_px < self.min_box_px:
+                self.get_logger().warn(
+                    f'[{drone_id}] 目标框过小({w_px:.1f}px < {self.min_box_px}px)，'
+                    '尺寸估距不可靠，本帧丢弃', throttle_duration_sec=2.0)
+                return
             # 尺寸估距：distance = fx * 真实宽度 / 像素宽度，空中目标也可定位
             world_xyz = pixel_size_to_world(
                 u, v, w_px, entry['info'].k,
