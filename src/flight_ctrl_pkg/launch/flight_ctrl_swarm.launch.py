@@ -42,6 +42,7 @@ def generate_launch_description():
 
     nodes = [
         DeclareLaunchArgument('enable_gimbal_cam_relay', default_value='false'),
+        DeclareLaunchArgument('min_track_alt', default_value='0.0'),
     ]
     for cfg in fleet:
         nodes.append(
@@ -66,7 +67,7 @@ def generate_launch_description():
                     ),
                     'control_hz': 50.0,
                     'enable_gimbal_cmd': True,
-                    'min_track_alt': 8.0,
+                    'min_track_alt': ParameterValue(LaunchConfiguration('min_track_alt'), value_type=float),
                     'target_ref_alt': 5.5,
                     'use_vel_feedforward': True,
                     'use_acc_feedforward': True,

@@ -64,7 +64,7 @@
 
 ```text
 flight_ctrl_pkg/
-├── package.xml                          # 包元信息与依赖声明 (v0.2.1)
+├── package.xml                          # 包元信息与依赖声明 (v0.2.2)
 ├── setup.py                             # 安装脚本（包含 scripts 下的 .sh、.params 和 .mavlink）
 ├── setup.cfg
 ├── README.md                            # 功能包说明与实测基准文档
@@ -93,7 +93,7 @@ flight_ctrl_pkg/
 └── test/
     ├── test_coord_utils.py              # 坐标转换、前馈控制与 4.5 m/s 常规档限幅单元测试
     ├── test_camera_relay.py             # 相机时间基准对齐单元测试
-    ├── test_px4_bridge_failsafe.py      # 失联返航、地面中断、三档速度与三机停机坪偏移单测
+    ├── test_px4_bridge_failsafe.py      # 失联返航、地面中断、三档速度、动作校验与高度参数单测
     └── test_dynamics_calibrator.py      # 标定节点稳态均值、矢量加速度与参数解析单元测试
 ```
 
@@ -116,7 +116,7 @@ source ./install/setup.bash
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 colcon test --packages-select flight_ctrl_pkg --event-handlers console_direct+
 colcon test-result --verbose
-# 预期结果：共运行 26 项测试，全部通过，无错误或跳过
+# 预期结果：共运行 29 项测试，全部通过，无错误或跳过
 ```
 
 ### 3. 单机仿真与动力学标定
@@ -208,10 +208,14 @@ ros2 launch flight_ctrl_pkg flight_ctrl_swarm.launch.py
 
 ## 六、与中枢及视觉模块配合说明
 
-1. **与中枢及启动器配合时需要注意的停机坪坐标**：
+1. **`TRACK` / `HOVER` 高度保护分工（`min_track_alt` 参数默认 `0.0`）**：
+   - `px4_bridge_node` 及 `flight_ctrl_single.launch.py`、`flight_ctrl_swarm.launch.py` 默认均将 `min_track_alt` 设为 `0.0`（关闭桥接侧 `TRACK`/`HOVER` 最低高度钳位），由中枢 `center_node` 的 `MIN_ALT`（`3.1 m`）统一负责非起飞降落状态的最低高度保护。
+   - 关闭该静默钳位后，中枢发出的目标高度加 `0.5 m` 环绕偏移（如 `5.5 m` 目标对应 `6.0 m` 环绕）及三机避碰 `COLLISION_CLIMB_STEP = 2.0 m` 战术拉升可按原值生效；其余模式（`ATTACK`/`INTERCEPT`/`PATROL`/`TAKEOFF`/`RETURN`）同样不经过 `min_track_alt` 钳位。
+   - 如需在特定试飞场景临时启用桥接侧下限，可通过启动参数 `min_track_alt:=3.1` 或运行时执行 `ros2 param set /px4_bridge_drone_1 min_track_alt 3.1` 即时生效；当 `min_track_alt > 0` 且实际触发钳位时，节点会节流输出 `WARN` 告警（标明原目标高度与钳位阈值）。
+2. **与中枢及启动器配合时需要注意的停机坪坐标**：
    - 中枢节点发布期望目标、机动动作和心跳话题后，飞控节点会按第二节的协议直接执行，双方不需要修改接口结构。
    - 飞控模块默认按 `(0, 0)`、`(0, 3)` 和 `(0, 6)`（单位：m）计算三架无人机在世界坐标系里的停机坪偏移（与场地模型 `moving_target_arena.sdf` 以及中枢返航坐标 `home_y = my_index * 3.0` 一致）。与仿真总启动器配合测试三机飞行时，需要确认启动器同样按照 `3.0 m` 的间距生成三架飞机，否则二号机和三号机的上报坐标会出现固定偏差。
-2. **视觉节点参数配置**：
+3. **视觉节点参数配置**：
    - 在启动视觉节点配合机载 `35°` 前斜相机运行时，可以通过下面这组参数传入相机的安装姿态和参考目标高度：
      ```bash
      ros2 run vision_pkg vision_node --ros-args \
@@ -234,6 +238,7 @@ ros2 launch flight_ctrl_pkg flight_ctrl_swarm.launch.py
 
 | 版本 | 日期 | 主要修改内容 |
 | :--- | :--- | :--- |
+| **`0.2.2`** | 2026-12-16 | 1. 将 `px4_bridge_node.py`、`flight_ctrl_single.launch.py` 与 `flight_ctrl_swarm.launch.py` 中的 `min_track_alt` 默认值统一调整为 `0.0`（关闭 `TRACK`/`HOVER` 下的 `8.0 m` 静默钳位，由中枢 `MIN_ALT` 统一负责低空高度保护），避免干扰 `target_z + 0.5 m` 环绕偏置与避碰 `+2.0 m` 战术拉升；<br>2. 在 `px4_bridge_node.py` 中新增动态参数回调 `_on_params_changed()`，支持运行时通过 `ros2 param set` 修改 `min_track_alt`（拒绝负数、布尔值与非有限数），并在显式启用且触发钳位时输出节流 `WARN` 告警（含原值与钳位值）；<br>3. 扩展至 29 项单元测试并在 `PX4 v1.17.0` + 最新 `center_node` 三机仿真中实测通过：`5.5 m` 目标单机 `TRACK` 实飞稳定在 `5.985 m`（`+0.5 m`）；`5.0 m` 目标三机并发 `TRACK` 下实飞分离为 `5.484 m`、`7.485 m` 与 `9.487 m`；运行时 `ros2 param set` 修改 `6.5` 与恢复 `0.0` 即时生效。 |
 | **`0.2.1`** | 2026-12-04 | 1. 保持 `PATROL` 复用常规非交战档限幅（`max_step_default=0.225` 对应 `4.5 m/s`，`gain_p=0.40`，`max_tether=0.9 m`），不新增单独档位分支；<br>2. 在 `coord_utils.py` 中新增常规档水平参考调节器 `regulate_regular_horizontal()`（含非有限数过滤）并接入 `px4_bridge_node` 常规分支，通过一阶低通平滑、加速度限幅与 PX4 位置环反补消除超调，并在交战档切回常规档时对齐虚拟位置与速度初值；<br>3. 为 `/{drone_id}/action` 增加 7 动作全大写精确白名单校验，并对期望坐标与云台输入补充 `NaN` 与 `Inf` 拦截，异常输入下告警并保持原状态；<br>4. `PX4 v1.17.0` 全流程实测通过（26 项单元测试、单机双相机/标定/双向切档/圆轨迹绕飞/失联 `RTL`、三机加相机巡逻返航及四包全栈同启）：`PATROL` 单机与三机稳态 `4.15 ~ 4.22 m/s`、峰值 `4.24 ~ 4.38 m/s`（超出 `4.5 m/s` 采样均为 0），交战档切回 `PATROL` 或 `HOVER` 在 `0.78 ~ 1.10 s` 内回落至 `5.0 m/s` 以下。 |
 | **`0.2.0`** | 2026-11-30 | 1. 将非交战状态 `max_step_default` 由 `0.14`（`2.8 m/s`）提高至 `0.225`（`4.5 m/s`），并保持 `INTERCEPT`（`7.6 m/s`）与 `ATTACK`（`12.4 m/s`）限幅及各档增益不变；<br>2. 将 `flight_ctrl_swarm.launch.py` 与 `start_px4_swarm.sh` 的三机停机坪 Y 轴偏移统一为 `0.0 m`、`3.0 m` 和 `6.0 m`，同时保留通过启动参数修改偏移量的接口；<br>3. 补齐 `setup.py` 对 `scripts/*.mavlink` 的安装规则；<br>4. 升级 `dynamics_calibrator.py` 支持三档测速、PX4 `ax/ay` 直接采样及参数读取，并根据 PX4 `v1.17.0` 软件在环仿真的实测结果更新了第五节的性能基准数据，同时修正 `heartbeat_timeout`（`1.5 s`）等接口参数与术语说明。 |
 | **`0.1.0`** | — | 初始版本，包含 50 Hz uXRCE-DDS 桥接、位置期望与速度、加速度前馈控制、相机图像转发、心跳超时保护与基础标定节点。 |
