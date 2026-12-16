@@ -48,6 +48,7 @@ from px4_msgs.msg import (
     VehicleOdometry,
     VehicleStatus,
 )
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import BatteryState
@@ -104,7 +105,7 @@ class Px4BridgeNode(Node):
         self.declare_parameter('prestream_ticks', 25)
         self.declare_parameter('align_yaw', True)
         self.declare_parameter('enable_gimbal_cmd', True)
-        self.declare_parameter('min_track_alt', 8.0)
+        self.declare_parameter('min_track_alt', 0.0)
         self.declare_parameter('target_ref_alt', 5.5)
         self.declare_parameter('use_vel_feedforward', True)
         self.declare_parameter('use_acc_feedforward', True)
@@ -133,6 +134,7 @@ class Px4BridgeNode(Node):
         self.use_vel_feedforward: bool = bool(p('use_vel_feedforward').value)
         self.use_acc_feedforward: bool = bool(p('use_acc_feedforward').value)
         self.max_yaw_rate_rad: float = math.radians(max(float(p('max_yaw_rate_deg').value), 10.0))
+        self.add_on_set_parameters_callback(self._on_params_changed)
 
         # -------------------- PX4 DDS QoS --------------------
         px4_qos = QoSProfile(
@@ -297,6 +299,22 @@ class Px4BridgeNode(Node):
     # -------------------- 内部时间戳工具 --------------------
     def _px4_timestamp_us(self) -> int:
         return int(self.get_clock().now().nanoseconds / 1000)
+
+    def _on_params_changed(self, params) -> SetParametersResult:
+        for param in params:
+            if param.name == 'min_track_alt':
+                if isinstance(param.value, bool):
+                    return SetParametersResult(successful=False, reason='min_track_alt 必须为数值')
+                try:
+                    val = float(param.value)
+                except (TypeError, ValueError):
+                    return SetParametersResult(successful=False, reason='min_track_alt 必须为数值')
+                if not math.isfinite(val) or val < 0.0:
+                    return SetParametersResult(
+                        successful=False, reason='min_track_alt 必须为非负有限数值'
+                    )
+                self.min_track_alt = val
+        return SetParametersResult(successful=True)
 
     # -------------------- 中枢输入回调 --------------------
     def _target_callback(self, msg: PoseStamped) -> None:
@@ -923,7 +941,13 @@ class Px4BridgeNode(Node):
 
                 if self.current_action in ('TRACK', 'HOVER') and self.min_track_alt > 0.0:
                     if tgt_d > -self.min_track_alt:
+                        raw_alt = -tgt_d
                         tgt_d = -self.min_track_alt
+                        self.get_logger().warn(
+                            f'[{self.drone_id}] {self.current_action} 目标高度 {raw_alt:.2f}m '
+                            f'低于 min_track_alt={self.min_track_alt:.2f}m，已钳位至 {self.min_track_alt:.2f}m',
+                            throttle_duration_sec=2.0,
+                        )
 
                 if self.align_yaw:
                     dn = tgt_n - self.real_n

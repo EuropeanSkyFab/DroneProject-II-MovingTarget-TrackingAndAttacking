@@ -5,6 +5,7 @@ from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -19,7 +20,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('enable_camera', default_value='true'),
         DeclareLaunchArgument('enable_gimbal', default_value='true'),
-        DeclareLaunchArgument('min_track_alt', default_value='8.0'),
+        DeclareLaunchArgument('min_track_alt', default_value='0.0'),
         DeclareLaunchArgument('target_ref_alt', default_value='5.5'),
         DeclareLaunchArgument('use_vel_feedforward', default_value='true'),
         DeclareLaunchArgument('use_acc_feedforward', default_value='true'),
@@ -37,7 +38,7 @@ def generate_launch_description():
                 'offset_y': 0.0,
                 'control_hz': control_hz,
                 'enable_gimbal_cmd': enable_gimbal,
-                'min_track_alt': min_track_alt,
+                'min_track_alt': ParameterValue(min_track_alt, value_type=float),
                 'target_ref_alt': target_ref_alt,
                 'use_vel_feedforward': use_vel_feedforward,
                 'use_acc_feedforward': use_acc_feedforward,

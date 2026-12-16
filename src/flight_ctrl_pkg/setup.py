@@ -6,7 +6,7 @@ package_name = 'flight_ctrl_pkg'
 
 setup(
     name=package_name,
-    version='0.2.1',
+    version='0.2.2',
     packages=find_packages(exclude=['test']),
     data_files=[
         ('share/ament_index/resource_index/packages',
