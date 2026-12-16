@@ -5,6 +5,8 @@ from __future__ import annotations
 from math import isfinite
 from typing import Optional, Sequence
 
+from algorithm_pkg.algorithm_core import normalize_ground_z
+
 Vec3 = tuple[float, float, float]
 
 # 视觉包约定的两种测距模式：1.0=地面投影，0.5=尺寸估距。
@@ -25,7 +27,7 @@ def validate_vision_sample(
     covariance: Optional[Sequence[float]],
     mode: float,
     max_var: float = 100.0,
-    min_z: float = 0.0,
+    min_z: float = -1e-3,
     max_z: float = 50.0,
 ) -> tuple[bool, str]:
     """检查一帧带协方差的视觉消息能不能进目标缓存。
@@ -35,7 +37,7 @@ def validate_vision_sample(
         covariance: 36 元素行优先协方差；只检查 x/y/z 三个对角元。
         mode: ``orientation.w``，1.0=地面投影，0.5=尺寸估距。
         max_var: 允许的最大位置方差，米²。
-        min_z: 允许的最低目标高度，米；地面目标可为 0。
+        min_z: 允许的最低目标高度，米；默认 ``-1e-3``（1 mm 容差，吸收负零）。
         max_z: 允许的最高目标高度，米。
 
     Returns:
@@ -51,7 +53,9 @@ def validate_vision_sample(
     if not isfinite(min_z) or not isfinite(max_z) or min_z > max_z:
         return False, "bad_z_range"
 
-    z = position[2]
+    # ! 地面投影射线求交可能产出 -8.88e-16 等负浮点零；比较前先归零，
+    # ! 避免即使显式传 min_z=0.0 时也被误判为 z_out_of_range。
+    z = normalize_ground_z(float(position[2]))
     if z < min_z or z > max_z:
         return False, "z_out_of_range"
 

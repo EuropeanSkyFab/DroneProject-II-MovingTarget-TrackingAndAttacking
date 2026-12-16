@@ -35,6 +35,7 @@ from algorithm_pkg.algorithm_core import (
     TargetSample,
     TargetState,
     Vec3,
+    normalize_ground_z,
     predict_target,
 )
 from algorithm_pkg.degrade_fsm import DegradeFSM
@@ -149,8 +150,15 @@ class TargetBuffer:
         if any(not isfinite(value) for value in point):
             return POINT_NON_FINITE
 
+        # 地面投影等浮点计算可能把 z=0 算成 -8.88e-16，入库前统一归零，
+        # 防止下游 validators 因 z < target_min_alt=0.0 二次拦截。
         self.samples.append(
-            TargetSample(stamp=stamp, x=point[0], y=point[1], z=point[2])
+            TargetSample(
+                stamp=stamp,
+                x=point[0],
+                y=point[1],
+                z=normalize_ground_z(point[2]),
+            )
         )
         while self.samples and now - self.samples[0].stamp > self.history_sec:
             self.samples.popleft()

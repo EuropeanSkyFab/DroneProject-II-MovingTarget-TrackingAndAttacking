@@ -235,14 +235,15 @@ def test_future_target_stamp_is_time_reversed(measured):
         (0.0, -1001.0, 10.0),
         (0.0, 0.0, 51.0),
         (0.0, 0.0, -1.0),
+        (0.0, 0.0, -50.0),
     ],
 )
 def test_target_out_of_bounds_is_classified(position, measured):
     """场景：目标位置超出输入侧边界（XY ±1000、高度 [0,50]）。
 
-    操作：调用 validate_target() 四次。
-    输入：x/y 越界、z 过高、z 低于地面。
-    预期：四次都返回 OUT_OF_BOUNDS，anomaly=INVALID。
+    操作：调用 validate_target() 五次。
+    输入：x/y 越界、z 过高、z 低于地面（含 -1.0 和 -50.0）。
+    预期：五次都返回 OUT_OF_BOUNDS，anomaly=INVALID。
     """
     status = validate_target(position, 0.9, 1.0, PlanParams())
 
@@ -250,6 +251,26 @@ def test_target_out_of_bounds_is_classified(position, measured):
     assert status.anomaly == ANOMALY_INVALID
 
     measured(f"position={position} -> {status.code.value}")
+
+
+def test_target_negative_float_zero_is_accepted(measured):
+    """场景：地面投影产生负浮点零 z=-8.88e-16。
+
+    操作：以默认 target_min_alt=0.0 调用 validate_target()。
+    输入：z=-8.881784197001252e-16。
+    预期：归零处理后通过边界校验，返回 FRESH。
+    """
+    status = validate_target(
+        (2.913, 3.484, -8.881784197001252e-16),
+        0.9,
+        1.0,
+        PlanParams(),
+    )
+
+    assert status.code is TargetCode.FRESH
+    assert status.is_usable is True
+
+    measured(f"code={status.code.value}, reason={status.reason}")
 
 
 def test_freq_anomaly_keeps_position_usable(measured):

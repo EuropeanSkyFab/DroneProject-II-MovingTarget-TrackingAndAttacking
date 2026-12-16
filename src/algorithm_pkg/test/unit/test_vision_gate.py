@@ -25,6 +25,14 @@ def test_ground_target_z_zero_is_accepted():
     assert ok, reason
 
 
+def test_ground_target_negative_float_zero_is_accepted_and_real_negative_rejected():
+    neg_zero = -8.881784197001252e-16
+    assert validate_vision_sample((2.913, 3.484, neg_zero), _cov(), 1.0) == (True, "ok")
+    assert validate_vision_sample((2.913, 3.484, neg_zero), _cov(), 1.0, min_z=0.0) == (True, "ok")
+    assert validate_vision_sample((2.913, 3.484, -50.0), _cov(), 1.0) == (False, "z_out_of_range")
+    assert validate_vision_sample((2.913, 3.484, -0.01), _cov(), 1.0) == (False, "z_out_of_range")
+
+
 def test_high_covariance_is_rejected():
     ok, reason = validate_vision_sample(
         POSITION, _cov(1e6, 1e6, 1e6), 1.0, max_var=100.0

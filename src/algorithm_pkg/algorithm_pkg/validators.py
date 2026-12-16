@@ -38,7 +38,7 @@ from math import isfinite
 from statistics import median
 from typing import Deque, Optional
 
-from algorithm_pkg.algorithm_core import TargetState, Vec3
+from algorithm_pkg.algorithm_core import TargetState, Vec3, normalize_ground_z
 from algorithm_pkg.plan_params import PlanParams
 from algorithm_pkg.plan_types import ALL_ACTIONS, DEPRECATED_ACTIONS
 
@@ -465,11 +465,13 @@ def validate_target(
         )
 
     x, y, z = position
+    # 拟合/直传的地面点可能带有 -8.88e-16 类浮点负零，判界前归零。
+    z_eff = normalize_ground_z(z)
     if (
         abs(x) > params.max_xy
         or abs(y) > params.max_xy
-        or z > params.max_alt
-        or z < params.target_min_alt
+        or z_eff > params.max_alt
+        or z_eff < params.target_min_alt
     ):
         return TargetStatus(
             code=TargetCode.OUT_OF_BOUNDS,
