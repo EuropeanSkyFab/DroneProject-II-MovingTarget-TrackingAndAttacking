@@ -220,20 +220,25 @@ class GroundStationGUI:
             # 桥接默认开云台中继，这样三机 GUI 直连联调时云台相机也能出图。
             {"id": "bridge",   "title": "桥接模块",
              "default": "/home/europeanskyfab/ros2_ws/src/flight_ctrl_pkg/launch/flight_ctrl_swarm.launch.py",
-             "args": "enable_gimbal_cam_relay:=true", "row": 0, "col": 0},
+             "args": "enable_gimbal_cam_relay:=true", "row": 0, "col": 0,
+             "clean": ["px4_bridge_node", "camera_relay_node", "flight_ctrl_swarm.launch.py"]},
             {"id": "vision",   "title": "视觉模块",
              "default": "/home/europeanskyfab/ros2_ws/src/vision_pkg/launch/vision_node.launch.py",
-             "args": "", "row": 0, "col": 1},
+             "args": "", "row": 0, "col": 1,
+             "clean": ["vision_node.launch.py", "vision_node --ros"]},
             {"id": "planning", "title": "规划模块",
              "default": "/home/europeanskyfab/ros2_ws/src/algorithm_pkg/launch/algorithm.launch.py",
-             "args": "", "row": 1, "col": 0},
+             "args": "", "row": 1, "col": 0,
+             "clean": ["algorithm.launch.py", "algorithm_node"]},
             {"id": "center",   "title": "中枢模块",
              "default": "/home/europeanskyfab/ros2_ws/src/center_node_pkg/launch/center_node.launch.py",
-             "args": "", "row": 1, "col": 1},
+             "args": "", "row": 1, "col": 1,
+             "clean": ["center_node.launch.py", "center_node --ros"]},
         ]
 
         self.monitor_vars = {}
         self.monitor_args = {}
+        self.monitor_clean = {}
         self.monitor_txts = {}
         self.processes = {}
         self.log_queues = {}
@@ -267,6 +272,7 @@ class GroundStationGUI:
             var = tk.StringVar(value=m["default"])
             self.monitor_vars[m["id"]] = var
             self.monitor_args[m["id"]] = m.get("args", "")
+            self.monitor_clean[m["id"]] = m.get("clean", [])
             
             entry_path = tk.Entry(top_bar, textvariable=var, width=12, state="readonly", bg="#4a4a4a", fg="white", font=("Consolas", 9))
             entry_path.pack(side="right", padx=2)
@@ -414,8 +420,22 @@ class GroundStationGUI:
                 if m_id == "bridge":
                     cmd.extend(["--ros-args", "-p", "drone_id:=drone_1", "-p", "port:=50052", "-p", "mav_port:=14540"])
 
-            # 启动进程
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, cwd=os.path.dirname(script_path))
+            # ★ 启动前清理同名残留：上次没关干净（GUI 重开 / launch 被杀但子节点活着）
+            #   会留下孤儿进程，旧进程继续占着同名节点和话题，新的一起来就互相抢。
+            for pat in self.monitor_clean.get(m_id, []):
+                try:
+                    r = subprocess.run(["pkill", "-9", "-f", pat],
+                                       capture_output=True, text=True)
+                    if r.returncode == 0:
+                        self.append_log(m_id, f"--- 已清理残留进程：{pat} ---\n")
+                except Exception:
+                    pass
+            time.sleep(0.3)
+
+            # 启动进程（新会话 = 独立进程组，关闭时可连同 ros2 launch 的子节点一起杀）
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, bufsize=1, cwd=os.path.dirname(script_path),
+                                    start_new_session=True)
             self.processes[m_id] = proc
             threading.Thread(target=self._read_output, args=(m_id, proc, self.log_queues[m_id]), daemon=True).start()
             
@@ -456,19 +476,25 @@ class GroundStationGUI:
         proc = self.processes.pop(m_id)
         self.append_log(m_id, f"--- 正在关闭 {m_id} ---\n")
         
-        # 暴力尝试杀掉整个进程组
+        # ★ 杀掉【整个进程组】：ros2 launch 的子节点（桥接/中继等）和 launch 不在同一进程链上，
+        #   只 terminate 父进程会留下孤儿节点（以前 12 个桥接就是这么来的）。
+        import signal as _signal
         try:
-            proc.terminate()
-        except:
-            pass
-            
+            os.killpg(os.getpgid(proc.pid), _signal.SIGINT)   # 先礼：让 launch 正常关子节点
+        except Exception:
+            try: proc.terminate()
+            except Exception: pass
+
         def force_kill(p, k):
-            try: 
-                p.wait(timeout=1.5)
+            try:
+                p.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
-                p.kill()
+                try:
+                    os.killpg(os.getpgid(p.pid), _signal.SIGKILL)
+                except Exception:
+                    p.kill()
                 p.wait() # 确保彻底死透
-                self.log_queues[k].put("--- 强制击杀 ---\n")
+                self.log_queues[k].put("--- 强制击杀（整个进程组） ---\n")
             except Exception:
                 pass
                 

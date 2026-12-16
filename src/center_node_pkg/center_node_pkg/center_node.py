@@ -62,7 +62,9 @@ class CenterNode(Node):
         # 2b. 新视觉消息：带协方差和测距模式。迁移期和旧话题并存。
         self.vision_cov_enabled = True
         self.vision_cov_max_var = 100.0   # 米²；大于它视为位置不可信
-        self.vision_cov_min_z = 0.0       # 地面目标允许 z=0
+        # 地面目标允许 z=0；但地面投影会算出 -8.88e-16（负零），严格 z<0 会误杀，
+        # 所以下限放到 -1mm（视觉的 z 分辨率远大于此，不影响真实过滤）。
+        self.vision_cov_min_z = -1e-3
         self.vision_legacy_timeout = 0.5  # 新话题 0.5 s 没更新才回退旧话题
         self.latest_vision_cov_time = 0.0
         if self.vision_cov_enabled:
@@ -176,13 +178,20 @@ class CenterNode(Node):
         self.MAX_XY_DIST = 1000.0   # 水平最大允许坐标（米），超过则丢弃
         self.MAX_ALT = 50.0        # 最大相对高度（米），比如上限 100 米
         self.MIN_ALT = 3.0     # 最低相对高度（米，因为向下为负，比如限制最低到 -50 米）
+        # 目标高度下限（与飞行器最低高度无关）：地面/低空目标允许；
+        # 原来输入过滤复用了 MIN_ALT，导致 z<3 的目标被当成"超出安全围栏"丢弃。
+        self.TARGET_MIN_Z = -1.0
         
         # 落地判定阈值（用于 RETURN 后自动回 GROUND）
         self.LAND_ALT_THRESHOLD = 0.3      # 高度低于此值视为落地（米）
         self.LAND_SPEED_THRESHOLD = 0.2    # 速度低于此值视为静止（m/s）
         
         # 追踪模式安全距离：己方与目标水平距离小于此值，绕圈跟随
-        self.TRACK_SAFE_DIST = 5.0   # 单位：米，按实测调
+        self.TRACK_SAFE_DIST = 7.0   # 环绕半径（米）：5.0 实测偏小，三机环绕时邻机距只有 8.7 m，落进 10 m 预警圈；7.0 时邻机距约 12.1 m，正好出避碰撤销阈值
+        # 环绕高度偏移（相对目标）：相机 35° 下视 + 7 m 环绕半径，
+        # 目标必须比相机低至少 0.5 m 才落进垂直视场上沿（atan(0.5/7)≈4.1°，
+        # 下视 FOV 上沿约 4°）；比目标高 0.5 m 就能稳定把目标放进画面。
+        self.TRACK_ORBIT_ALT_OFFSET = 0.5
         # 重捕获队形边长：必须大于避碰撤销阈值 12 m，留 2 m 余量。
         # 这样三机在正常队形下永远不会触发避碰，队形与避障解耦。
         self.RECAPTURE_SPACING = 14.0
@@ -204,6 +213,16 @@ class CenterNode(Node):
         self._patrol_reach_t = {}     # {drone_id: 到达航点时刻}
         self._patrol_log_t = {}       # {drone_id: 上次状态行时刻}
 
+        # ===== HOVER 锚点（TODO-3）=====
+        # HOVER 语义应是"保持进入时的那一点"。原来 resolve_hover_point() 每帧
+        # 回退到"当前位置"（无状态），叠加避碰推力后锚点随飞机漂移，实测起飞后
+        # 可漂出 ~16 m。这里在进入 HOVER 时捕获一次锚点，之后固定使用；
+        # 避碰偏移只作为该锚点上的临时偏置，不写回锚点。
+        self._hover_anchor = {}       # {drone_id: (x, y, z)}
+        # 悬停避碰的"有界偏移"（相对锚点，只水平面），避免每帧叠推力把飞机推走
+        self._hover_offset = {}       # {drone_id: (dx, dy)}
+        self.HOVER_OFFSET_MAX = 10.0  # 相对锚点的最大偏移（米）
+
         # ===== 起飞完成判定（自动转 HOVER）=====
         # 条件：高度到位（|z - TAKEOFF_ALT| < TAKEOFF_DONE_TOL）
         #       且竖直速度收敛（|vz| < TAKEOFF_DONE_VZ），持续 TAKEOFF_DONE_HOLD 秒。
@@ -218,7 +237,7 @@ class CenterNode(Node):
         self.COLLISION_CANCEL_DIST = 12.0   # 拉开到该距离以上才撤销避让（滞回，防边界抖动）
         self.COLLISION_DANGER_DIST = 6.0    # 危险紧急排斥的距离
         # 低权限机遇到对方平飞时的单次战术拉升高度（多邻居可叠加）。
-        self.COLLISION_CLIMB_STEP = 1.0
+        self.COLLISION_CLIMB_STEP = 2.0
         self._avoid_active = {}             # {(me, other): 当前是否处于避让状态}
         
         # 延迟阈值（秒），用于检测数据的时效与可信度（按需修改）
@@ -644,7 +663,7 @@ class CenterNode(Node):
             if math.isnan(x) or math.isnan(y) or math.isnan(z) or math.isinf(x) or math.isinf(y) or math.isinf(z):
                 self.get_logger().warn("规划数据非法 (NaN 或 Inf)！已丢弃。", throttle_duration_sec=1.0)
                 return
-            if abs(x) > self.MAX_XY_DIST or abs(y) > self.MAX_XY_DIST or z > self.MAX_ALT or z < self.MIN_ALT:
+            if abs(x) > self.MAX_XY_DIST or abs(y) > self.MAX_XY_DIST or z > self.MAX_ALT or z < self.TARGET_MIN_Z:
                 self.get_logger().warn(f"规划目标超出安全围栏！已丢弃。", throttle_duration_sec=1.0)
                 return
 
@@ -691,7 +710,7 @@ class CenterNode(Node):
             return
             
         # 拦截超出物理边界的数据（引用在 __init__ 里定义的变量）
-        if abs(x) > self.MAX_XY_DIST or abs(y) > self.MAX_XY_DIST or z > self.MAX_ALT or z < self.MIN_ALT:
+        if abs(x) > self.MAX_XY_DIST or abs(y) > self.MAX_XY_DIST or z > self.MAX_ALT or z < self.TARGET_MIN_Z:
             self.get_logger().warn(f"目标超出安全围栏！x={x}, y={y}, z={z}。已丢弃。",throttle_duration_sec=1.0 )
             return
 
@@ -800,6 +819,8 @@ class CenterNode(Node):
             self._patrol_wp.pop(new_drone_id, None)
             self._patrol_reach_t.pop(new_drone_id, None)
             self._patrol_log_t.pop(new_drone_id, None)
+            self._hover_anchor.pop(new_drone_id, None)
+            self._hover_offset.pop(new_drone_id, None)
             self._takeoff_done_t.pop(new_drone_id, None)
             
             # （可选）如果你代码里还有遗留的全局 active_drone_id，为了方便兼容单机逻辑，可以同步一下，但多机核心看 drone_modes
@@ -848,6 +869,10 @@ class CenterNode(Node):
         for drone_id in self.swarm_config:
             # 1. 获取该飞机的专属状态（如果字典里没有，默认在地面）
             mode = self.drone_modes.get(drone_id, "GROUND")
+            if mode != "HOVER":
+                # 不在 HOVER 就不保留锚点：下次进 HOVER 重新捕获
+                self._hover_anchor.pop(drone_id, None)
+                self._hover_offset.pop(drone_id, None)
             
             # 2. 获取该飞机的实时状态（可能还没收到，是 None）
             my_state = self.drone_states.get(drone_id)
@@ -928,37 +953,71 @@ class CenterNode(Node):
                         time.time() - self.last_plan_times[drone_id],
                         self.max_plan_delay,
                     )
-                    target_x, target_y, target_z = base
+                    # ★ TODO-3：锚点语义
+                    #   - 规划给了新鲜 HOVER 点：以规划点为锚点并记住；
+                    #   - 否则用进入 HOVER 时捕获的锚点；还没有就此刻捕获一次。
+                    if source == "plan":
+                        self._hover_anchor[drone_id] = base
+                    else:
+                        anchor = self._hover_anchor.get(drone_id)
+                        if anchor is None:
+                            anchor = own_xyz
+                            self._hover_anchor[drone_id] = anchor
+                            self.get_logger().info(
+                                f"{drone_id} 进入 HOVER，锚定悬停点 "
+                                f"({anchor[0]:.2f}, {anchor[1]:.2f}, {anchor[2]:.2f})")
+                        base = anchor
                     if source == "plan":
                         self.get_logger().debug(
                             f"{drone_id} HOVER 使用规划固定点",
                             throttle_duration_sec=2.0,
                         )
 
-                    # ★ 悬停时的主动避障：如果别人靠得太近，立刻挪窝
+                    # ★ 悬停避碰（2026-12-16 重做，配合 TODO-3 锚点）
+                    #   旧写法：每帧把推力叠加在锚点上（(6-d)*1.5），三机停机坪只隔 3 m，
+                    #   锚点天然在 6 m 危险圈内，于是每帧都推 → 顺着推出 8~16 m 不收敛。
+                    #   新写法：把目标点"重定位"到距对方 6.5 m 处，结果记成相对锚点的
+                    #   【有界偏移】(≤ HOVER_OFFSET_MAX) 并保持；冲突解除后不再变化，
+                    #   飞机就稳定停在该点。
+                    hoff_x, hoff_y = self._hover_offset.get(drone_id, (0.0, 0.0))
+                    tx = base[0] + hoff_x
+                    ty = base[1] + hoff_y
+                    adjusted = False
                     for other_id in self.swarm_config:
-                        if other_id == drone_id: continue
+                        if other_id == drone_id:
+                            continue
                         other_state = self.drone_states.get(other_id)
                         other_mode = self.drone_modes.get(other_id, "GROUND")
-                        
-                        if other_state is not None and other_mode != "GROUND":
-                            odx = target_x - other_state.pose.pose.position.x
-                            ody = target_y - other_state.pose.pose.position.y
-                            odz = target_z - other_state.pose.pose.position.z
-                            dist = math.sqrt(odx**2 + ody**2 + odz**2)
-                            
-                            # 如果别人离我小于 6 米，我要主动推开自己
-                            if dist < 6.0 and dist > 0.01:
-                                repel_x = odx / dist
-                                repel_y = ody / dist
-                                # 推力大小根据距离反比
-                                push_force = (6.0 - dist) * 1.5
-                                
-                                target_x += repel_x * push_force
-                                target_y += repel_y * push_force
-                                
-                                self.get_logger().warn(f"{drone_id} 悬停中察觉危险，主动平移", throttle_duration_sec=1.0)
-                                
+                        if other_state is None or other_mode == "GROUND":
+                            continue
+                        ox = other_state.pose.pose.position.x
+                        oy = other_state.pose.pose.position.y
+                        dx, dy = tx - ox, ty - oy
+                        hd = math.hypot(dx, dy)
+                        oz = base[2] - other_state.pose.pose.position.z
+                        dist3 = math.sqrt(dx * dx + dy * dy + oz * oz)
+                        if hd < 1e-3:
+                            dx, dy, hd = 1.0, 0.0, 1.0
+                        if dist3 < 6.0:
+                            # 目标点沿远离方向推到距对方 6.5 m（水平面内）
+                            tx = ox + dx / hd * 6.5
+                            ty = oy + dy / hd * 6.5
+                            adjusted = True
+
+                    off_x, off_y = tx - base[0], ty - base[1]
+                    off_mag = math.hypot(off_x, off_y)
+                    if off_mag > self.HOVER_OFFSET_MAX:
+                        off_x *= self.HOVER_OFFSET_MAX / off_mag
+                        off_y *= self.HOVER_OFFSET_MAX / off_mag
+                    self._hover_offset[drone_id] = (off_x, off_y)
+                    if adjusted:
+                        self.get_logger().warn(
+                            f"{drone_id} 悬停避碰：偏移 ({off_x:.1f}, {off_y:.1f}) m",
+                            throttle_duration_sec=1.0)
+
+                    target_x = base[0] + off_x
+                    target_y = base[1] + off_y
+                    target_z = base[2]
                     target = PoseStamped()
                     target.header.stamp = self.get_clock().now().to_msg()
                     target.header.frame_id = "world"
@@ -1062,6 +1121,12 @@ class CenterNode(Node):
                 if target is not None and my_state is not None:
                     # 必须深拷贝，防止污染全局/字典变量
                     target = copy.deepcopy(target)
+                    
+                    # ★ 环绕高度比目标高 0.5 m（只对视觉跟飞；重捕获按规划点走不加）
+                    #   35° 下视相机 + 7 m 环绕半径：目标低于相机 0.5 m 时
+                    #   俯角 atan(0.5/7)≈4.1°，刚好进垂直视场上沿。
+                    if using_vision:
+                        target.pose.position.z += self.TRACK_ORBIT_ALT_OFFSET
                     
                     # 计算与目标的相对位置
                     dx = target.pose.position.x - my_state.pose.pose.position.x
