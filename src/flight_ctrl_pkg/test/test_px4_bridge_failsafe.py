@@ -11,6 +11,7 @@ from geometry_msgs.msg import PoseStamped, Vector3
 from launch import LaunchContext
 from px4_msgs.msg import VehicleCommand, VehicleLocalPosition, VehicleStatus
 import rclpy
+from rclpy.parameter import Parameter
 from std_msgs.msg import Empty, String
 import yaml
 
@@ -460,6 +461,187 @@ def test_nonfinite_target_gimbal_and_velocity_are_guarded():
         assert len(trajs.msgs) == 1
         sp = trajs.msgs[0]
         assert all(math.isfinite(v) for v in (*sp.position, *sp.velocity, *sp.acceleration))
+    finally:
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+def _extract_launch_defaults_and_bridge_params(launch_filename: str, overrides=None):
+    pkg_root = Path(__file__).resolve().parent.parent
+    launch_path = pkg_root / 'launch' / launch_filename
+    spec = importlib.util.spec_from_file_location(launch_filename.replace('.', '_'), launch_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    ld = mod.generate_launch_description()
+    ctx = LaunchContext()
+    defaults = {}
+    bridge_params = {}
+
+    def _eval_key(raw_key):
+        if isinstance(raw_key, str):
+            return raw_key
+        if isinstance(raw_key, (list, tuple)):
+            return ''.join(sub.perform(ctx) if hasattr(sub, 'perform') else str(sub) for sub in raw_key)
+        return raw_key.perform(ctx) if hasattr(raw_key, 'perform') else str(raw_key)
+
+    def _eval_val(raw_val):
+        if hasattr(raw_val, 'evaluate'):
+            return raw_val.evaluate(ctx)
+        if isinstance(raw_val, (list, tuple)):
+            text = ''.join(sub.perform(ctx) if hasattr(sub, 'perform') else str(sub) for sub in raw_val)
+            return yaml.safe_load(text)
+        val = raw_val.perform(ctx) if hasattr(raw_val, 'perform') else raw_val
+        return yaml.safe_load(val) if isinstance(val, str) else val
+
+    for entity in ld.entities:
+        if hasattr(entity, 'name') and hasattr(entity, 'default_value') and entity.default_value is not None:
+            defaults[entity.name] = ''.join(sub.perform(ctx) for sub in entity.default_value)
+            ctx.launch_configurations[entity.name] = defaults[entity.name]
+            if overrides and entity.name in overrides:
+                ctx.launch_configurations[entity.name] = str(overrides[entity.name])
+        elif entity.__class__.__name__ == 'Node':
+            params_tuple = entity.__dict__.get('_Node__parameters') or ()
+            for p_entry in params_tuple:
+                if not isinstance(p_entry, dict):
+                    continue
+                resolved = {_eval_key(k): _eval_val(v) for k, v in p_entry.items()}
+                if 'drone_id' in resolved and 'min_track_alt' in resolved:
+                    bridge_params[str(resolved['drone_id'])] = float(resolved['min_track_alt'])
+    return defaults, bridge_params
+
+
+def test_min_track_alt_defaults_to_zero_across_node_and_launches():
+    """Verify min_track_alt defaults to 0.0 (disabled) in node and both launch files (R1)."""
+    rclpy.init()
+    node = None
+    try:
+        node = Px4BridgeNode()
+        node.timer.cancel()
+        assert math.isclose(node.min_track_alt, 0.0, abs_tol=1e-9)
+        assert math.isclose(float(node.get_parameter('min_track_alt').value), 0.0, abs_tol=1e-9)
+    finally:
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+    single_def, single_params = _extract_launch_defaults_and_bridge_params('flight_ctrl_single.launch.py')
+    assert single_def['min_track_alt'] == '0.0'
+    assert single_params == {'drone_1': 0.0}
+
+    swarm_def, swarm_params = _extract_launch_defaults_and_bridge_params('flight_ctrl_swarm.launch.py')
+    assert swarm_def['min_track_alt'] == '0.0'
+    assert swarm_params == {'drone_1': 0.0, 'drone_2': 0.0, 'drone_3': 0.0}
+
+    _, swarm_over = _extract_launch_defaults_and_bridge_params(
+        'flight_ctrl_swarm.launch.py', overrides={'min_track_alt': '3.1'}
+    )
+    assert swarm_over == {'drone_1': 3.1, 'drone_2': 3.1, 'drone_3': 3.1}
+
+
+def test_track_and_hover_preserve_commanded_altitudes_below_8m():
+    """Verify default min_track_alt=0.0 passes 5.5m/6.0m/7.5m TRACK and HOVER setpoints without 8m clamping."""
+    rclpy.init()
+    node = None
+    try:
+        node, _cmds, _offboards, trajs = _setup_node(heartbeat_timeout=1.5)
+        warnings = []
+        orig_warn = node.get_logger().warn
+        node.get_logger().warn = lambda msg, **kw: warnings.append(msg) or orig_warn(msg, **kw)
+        node._status_callback(
+            _make_status(VehicleStatus.ARMING_STATE_ARMED, VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+        )
+        node.flight_phase = 'AIRBORNE'
+        node._heartbeat_callback(Empty())
+
+        for action, target_z in [('TRACK', 5.5), ('TRACK', 6.0), ('TRACK', 7.5), ('HOVER', 5.5), ('HOVER', 7.5)]:
+            m_act = String()
+            m_act.data = action
+            node._action_callback(m_act)
+            node._local_pos_callback(_make_lpos(0.0, 0.0, -target_z))
+            node.shadow_n, node.shadow_e, node.shadow_d = 0.0, 0.0, -target_z
+            node._target_callback(_make_target(0.0, 0.0, target_z))
+            trajs.msgs.clear()
+            node._control_loop()
+            assert len(trajs.msgs) == 1
+            assert math.isclose(-trajs.msgs[0].position[2], target_z, abs_tol=1e-4)
+
+        assert not any('min_track_alt' in w for w in warnings)
+    finally:
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+def test_min_track_alt_runtime_param_set_warn_and_bypass():
+    """Verify runtime ros2 param set updates min_track_alt, warns on clamp, and bypasses non-TRACK/HOVER."""
+    rclpy.init()
+    node = None
+    try:
+        node, _cmds, _offboards, trajs = _setup_node(heartbeat_timeout=1.5)
+        warnings = []
+        orig_warn = node.get_logger().warn
+        node.get_logger().warn = lambda msg, **kw: warnings.append(msg) or orig_warn(msg, **kw)
+        node._status_callback(
+            _make_status(VehicleStatus.ARMING_STATE_ARMED, VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+        )
+        node.flight_phase = 'AIRBORNE'
+        node._heartbeat_callback(Empty())
+        node._local_pos_callback(_make_lpos(0.0, 0.0, -4.0))
+        node.shadow_n, node.shadow_e, node.shadow_d = 0.0, 0.0, -4.0
+
+        # Invalid runtime values must be rejected without modifying active threshold
+        for bad_param in [
+            Parameter('min_track_alt', Parameter.Type.DOUBLE, -1.0),
+            Parameter('min_track_alt', Parameter.Type.DOUBLE, float('nan')),
+            Parameter('min_track_alt', Parameter.Type.BOOL, True),
+        ]:
+            res = node.set_parameters([bad_param])
+            assert not res[0].successful
+            assert math.isclose(node.min_track_alt, 0.0, abs_tol=1e-9)
+
+        # Enable 3.1m clamp at runtime
+        res_ok = node.set_parameters([Parameter('min_track_alt', Parameter.Type.DOUBLE, 3.1)])
+        assert res_ok[0].successful
+        assert math.isclose(node.min_track_alt, 3.1, abs_tol=1e-6)
+
+        m_trk = String()
+        m_trk.data = 'TRACK'
+        node._action_callback(m_trk)
+        node._target_callback(_make_target(0.0, 0.0, 2.0))
+        node._control_loop()
+        assert node.shadow_d < -2.0  # climbing toward -3.1, not hovering at -2.0
+        assert any('min_track_alt=3.10m' in w and '2.00m' in w for w in warnings)
+
+        # PATROL, INTERCEPT, ATTACK must still bypass min_track_alt even when enabled
+        warnings.clear()
+        for bypass_act in ('PATROL', 'INTERCEPT', 'ATTACK'):
+            m_act = String()
+            m_act.data = bypass_act
+            node._action_callback(m_act)
+            node._local_pos_callback(_make_lpos(0.0, 0.0, -2.0))
+            node.shadow_n, node.shadow_e, node.shadow_d = 0.0, 0.0, -2.0
+            node._target_callback(_make_target(0.0, 0.0, 2.0))
+            trajs.msgs.clear()
+            node._control_loop()
+            assert math.isclose(-trajs.msgs[0].position[2], 2.0, abs_tol=1e-4)
+        assert not any('min_track_alt' in w for w in warnings)
+
+        # Disabling back to 0.0 at runtime immediately stops clamping TRACK
+        res_zero = node.set_parameters([Parameter('min_track_alt', Parameter.Type.DOUBLE, 0.0)])
+        assert res_zero[0].successful
+        node._action_callback(m_trk)
+        node._local_pos_callback(_make_lpos(0.0, 0.0, -2.0))
+        node.shadow_n, node.shadow_e, node.shadow_d = 0.0, 0.0, -2.0
+        node._target_callback(_make_target(0.0, 0.0, 2.0))
+        trajs.msgs.clear()
+        node._control_loop()
+        assert math.isclose(-trajs.msgs[0].position[2], 2.0, abs_tol=1e-4)
     finally:
         if node is not None:
             node.destroy_node()
