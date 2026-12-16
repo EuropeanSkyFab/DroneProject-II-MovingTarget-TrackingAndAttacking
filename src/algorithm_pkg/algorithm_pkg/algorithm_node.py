@@ -50,7 +50,7 @@ ROS 参数（launch 里的默认值）：
 ``vision_use_covariance``             true       是否订阅带协方差的视觉话题
 ``vision_cov_topic``                  cov 话题   带协方差视觉话题名
 ``vision_cov_max_var``                100.0      允许的最大位置方差，m²
-``vision_cov_min_z``                  0.0        目标最低高度，m；地面目标可为 0
+``vision_cov_min_z``                  -1e-3      目标最低高度，m；1 mm 容差吸收地面投影负零
 ``vision_legacy_timeout``             0.5        带协方差话题停多久后回退无协方差话题，s
 ``history_sec``                       3.0        目标采样窗口，s
 ``default_action``                    HOVER      未收到战术指令时的模式
@@ -161,7 +161,7 @@ class AlgorithmNode(Node):
             self.declare_parameter("vision_cov_max_var", 100.0).value
         )
         self._vision_cov_min_z = float(
-            self.declare_parameter("vision_cov_min_z", 0.0).value
+            self.declare_parameter("vision_cov_min_z", -1e-3).value
         )
         self._vision_legacy_timeout = float(
             self.declare_parameter("vision_legacy_timeout", 0.5).value

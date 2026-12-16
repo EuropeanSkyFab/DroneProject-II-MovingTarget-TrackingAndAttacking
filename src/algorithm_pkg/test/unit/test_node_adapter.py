@@ -132,6 +132,21 @@ def test_target_buffer_rejects_non_finite_point(measured):
     assert len(buffer.samples) == 0
 
 
+def test_target_buffer_normalizes_negative_float_zero_z(measured):
+    """场景：地面投影写入 z=-8.88e-16 的负浮点零。
+
+    预期：入库时归零为 0.0，避免下游因 target_min_alt=0.0 误杀。
+    """
+    buffer = TargetBuffer()
+    problem = buffer.offer(
+        10.0, (2.913, 3.484, -8.881784197001252e-16), now=10.0
+    )
+    stored_z = buffer.samples[-1].z
+    measured(f"problem={problem}, stored_z={stored_z}")
+    assert problem is None
+    assert stored_z == 0.0
+
+
 def test_choose_target_prefers_fresh_vision(measured):
     """场景：视觉与外部源都新鲜。
 

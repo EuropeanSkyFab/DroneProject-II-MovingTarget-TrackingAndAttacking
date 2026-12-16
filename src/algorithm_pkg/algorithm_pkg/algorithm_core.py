@@ -28,6 +28,22 @@ Vec3 = tuple[float, float, float]
 
 _EPS = 1e-9
 
+# 地面投影等浮点运算可能产出如 -8.88e-16 的负零，1 微米内视为 0.0。
+GROUND_Z_EPS = 1e-6
+
+
+def normalize_ground_z(z: float, eps: float = GROUND_Z_EPS) -> float:
+    """把地面投影等浮点误差产生的极小高度（如 -8.88e-16）归零。
+
+    Args:
+        z: 原始高度，ENU 米。
+        eps: 归零绝对容差，默认 ``1e-6`` 米。
+
+    Returns:
+        ``abs(z) < eps`` 时返回 ``0.0``，否则原样返回 ``z``。
+    """
+    return 0.0 if abs(z) < eps else z
+
 # 己方速度低于该值时没有可信朝向，动力学判定跳过，单位米/秒。
 # 这个阈值同时用作 R_min 计算的速度下限：低速时 R_min→0，
 # 强行判定会把所有转弯都放过，不如显式跳过。

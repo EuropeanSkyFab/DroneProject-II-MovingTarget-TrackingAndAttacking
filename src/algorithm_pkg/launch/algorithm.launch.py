@@ -68,7 +68,7 @@ def generate_launch_description():
                 {'vision_use_covariance': True},
                 {'vision_cov_topic': '/vision/target_pose_cov'},
                 {'vision_cov_max_var': 100.0},   # 米²；大于它视为位置不可信
-                {'vision_cov_min_z': 0.0},       # 地面目标允许 z=0
+                {'vision_cov_min_z': -1e-3},     # 地面目标允许 z=0，1 mm 容差吸收负零
                 {'vision_legacy_timeout': 0.5},  # 带协方差话题停多久后回退
 
                 # 没收到 /strategy/cmd 前的默认模式；HOVER 最安全。
