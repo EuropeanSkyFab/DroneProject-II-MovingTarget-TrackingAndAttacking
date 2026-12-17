@@ -66,12 +66,14 @@ class VisionNode(Node):
         self.declare_parameter('detector_type', 'color')        # 'color' 或 'yolo'
         self.declare_parameter('ground_z', 0.0)                 # 目标所在平面高度（地面为 0）
         self.declare_parameter('process_every_n_frames', 1)     # parallel 模式下降载用
-        # 测距模式（回应规划组反馈：投影法在部分场景距离算不出来）
-        #   'auto'  : 设置了 target_real_width 时优先尺寸估距，否则地面投影（默认）
-        #   'ground': 强制地面投影（老行为）
-        #   'size'  : 强制尺寸估距（必须设置 target_real_width）
-        self.declare_parameter('distance_mode', 'auto')
-        self.declare_parameter('target_real_width', 0.0)        # 目标真实宽度（米），0=未标定
+        # 测距模式（空中目标是本项目常态场景，默认走尺寸估距）
+        #   'size'  : 尺寸估距（空中目标可用，需标定 target_real_width）——默认
+        #   'ground': 强制地面投影（仅适用贴地目标）
+        #   'auto'  : 设置了 target_real_width 时用 size，否则 ground
+        self.declare_parameter('distance_mode', 'size')
+        # 目标真实宽度（米）。默认 1.39 = 红靶固定翼(red_target_uav)翼展。
+        # 正对/俯视机翼时取翼展 1.39；侧对时机翼不可见、需按机身长重新标定。
+        self.declare_parameter('target_real_width', 1.39)
         # 颜色检测阈值（默认红色靶机，HSV 双区间）
         self.declare_parameter('hsv_lower1', [0, 120, 70])
         self.declare_parameter('hsv_upper1', [10, 255, 255])
@@ -84,8 +86,12 @@ class VisionNode(Node):
         self.declare_parameter('yolo_model_path', 'yolov8n.pt')
         self.declare_parameter('yolo_conf', 0.4)
         self.declare_parameter('yolo_target_class', -1)
-        # 相机安装外参（弧度，默认 0,0,0 = 垂直朝下安装）
-        self.declare_parameter('camera_mount_rpy', [0.0, 0.0, 0.0])
+        # 相机安装外参（弧度，ZYX 欧拉角顺序）。
+        # 默认对齐仿真 x500_down_cam：前斜下视（光轴从垂直朝下再前倾 35°，即 roll=55°）：
+        #   roll=0.95993109 rad(≈55°)、pitch=0、yaw=-1.57079633 rad(=-90°)
+        self.declare_parameter('camera_mount_roll', 0.95993109)
+        self.declare_parameter('camera_mount_pitch', 0.0)
+        self.declare_parameter('camera_mount_yaw', -1.57079633)
 
         p = self.get_parameter
         self.drone_ids = list(p('drone_ids').value)
@@ -96,8 +102,10 @@ class VisionNode(Node):
         self.distance_mode = p('distance_mode').value
         self.target_real_width = p('target_real_width').value
         self.min_box_px = p('min_box_px').value
-        rpy = p('camera_mount_rpy').value
-        self.R_bc = camera_mount_matrix(rpy[0], rpy[1], rpy[2])
+        self.R_bc = camera_mount_matrix(
+            p('camera_mount_roll').value,
+            p('camera_mount_pitch').value,
+            p('camera_mount_yaw').value)
 
         # ------------------------------ 检测器（全集群单实例） ------------------------------
         detector_type = p('detector_type').value
@@ -286,7 +294,7 @@ class VisionNode(Node):
             valid = True
             mode_tag = 'size'
         else:
-            # 地面投影（默认路径，附带位置协方差）
+            # 地面投影（附带位置协方差；仅适用贴地目标，空中目标会得到错误的 z=ground_z）
             world_xyz, cov, valid = pixel_to_world_cov(
                 u, v,
                 entry['info'].k,
@@ -295,6 +303,10 @@ class VisionNode(Node):
                 self.R_bc,
                 ground_z=self.ground_z)
             mode_tag = 'ground'
+            self.get_logger().warn(
+                f'[{drone_id}] 当前为地面投影模式，仅适用于贴地目标；'
+                '空中目标请用 distance_mode:=size 并标定 target_real_width',
+                throttle_duration_sec=5.0)
             if not valid:
                 self.get_logger().warn(
                     f'[{drone_id}] 射线朝天/平行地面或内参无效，距离不可得，'
