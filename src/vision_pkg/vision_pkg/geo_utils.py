@@ -139,6 +139,8 @@ def pixel_to_world_cov(u, v, camera_info_k, drone_position, drone_quaternion,
     p = p0 + t * d_world
     if not np.all(np.isfinite(p)):
         return tuple(p0), _unknown_cov(unknown_var), False
+    # 浮点误差会让 p[2] 出现 -8.88e-16 之类的负零，下游 z<min_z 门会误判越界，这里钳到精确值
+    p[2] = ground_z
 
     # 4) 位置不确定度估计
     #    角度不确定度 sigma_angle = sigma_px / f；地面点误差约 sigma_angle * t。
