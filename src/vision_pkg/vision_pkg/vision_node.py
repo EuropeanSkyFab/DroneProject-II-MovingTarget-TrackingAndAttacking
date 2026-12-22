@@ -79,7 +79,10 @@ class VisionNode(Node):
         self.declare_parameter('hsv_upper1', [10, 255, 255])
         self.declare_parameter('hsv_lower2', [170, 120, 70])
         self.declare_parameter('hsv_upper2', [180, 255, 255])
-        self.declare_parameter('min_area', 200)
+        # 颜色连通域最小面积。固定翼靶机只有机翼是红色，左右机翼被机身隔开，
+        # 较小一侧机翼约 100px；默认 200 会把另一侧机翼滤掉，导致尺寸估距只拿到
+        # 单侧机翼宽度、距离高估（§7）。故降到 50 以保留两侧机翼，再在检测器里合并。
+        self.declare_parameter('min_area', 50)
         self.declare_parameter('min_box_px', 8)             # 尺寸估距最小像素框宽防护（P1）
         self.declare_parameter('detector_ready', True)      # 检测器就绪状态（P2 可查）
         # YOLO 配置

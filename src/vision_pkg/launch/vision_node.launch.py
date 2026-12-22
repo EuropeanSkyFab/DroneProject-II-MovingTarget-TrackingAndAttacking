@@ -28,7 +28,7 @@ def generate_launch_description():
         DeclareLaunchArgument('camera_mount_pitch', default_value='0.0'),
         DeclareLaunchArgument('camera_mount_yaw', default_value='-1.57079633'),
         # ---- 颜色检测阈值 ----
-        DeclareLaunchArgument('min_area', default_value='200'),
+        DeclareLaunchArgument('min_area', default_value='50'),              # 需 < 另一侧机翼面积(~110px)以保留两侧机翼
         DeclareLaunchArgument('min_box_px', default_value='8'),            # 尺寸估距最小框宽
         # ---- 多机与算力 ----
         DeclareLaunchArgument('process_mode', default_value='round_robin'),  # round_robin / parallel

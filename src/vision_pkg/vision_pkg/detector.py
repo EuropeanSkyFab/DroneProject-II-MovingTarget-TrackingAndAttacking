@@ -61,8 +61,13 @@ class ColorBlobDetector:
 
     def detect_with_size(self, bgr_image):
         """
-        返回最大色块的 (u, v, w_px)：质心 + 包围盒像素宽度。
+        返回 (u, v, w_px)：合并全部红色连通域后的整体质心 + 外接框像素宽度。
+
         w_px 用于"已知目标真实宽度"的单目测距（pixel_size_to_world）。
+        注意：w_px 是【整目标合并外接框宽】，不是单个连通域宽。固定翼靶机只有机翼是
+        红色、左右机翼被机身隔开成多个连通域，若只取最大单个连通域会拿到"单侧机翼"
+        宽度，导致距离高估约 1.6~1.8 倍（§7 实测）。故这里合并所有面积 >= min_area 的
+        连通域，取外接框宽 + 面积加权质心（等价于全部红色像素的质心）。
         """
         hsv = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2HSV)
         mask = cv2.inRange(hsv, self.lower1, self.upper1)
@@ -71,18 +76,32 @@ class ColorBlobDetector:
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._kernel)
 
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        best, best_area = None, self.min_area
+
+        x_min = y_min = float('inf')
+        x_max = y_max = float('-inf')
+        m00_total = m10_total = m01_total = 0.0
         for c in contours:
-            area = cv2.contourArea(c)
-            if area < best_area:
+            if cv2.contourArea(c) < self.min_area:
                 continue
             m = cv2.moments(c)
             if abs(m["m00"]) < 1e-9:
                 continue
-            _x, _y, w, _h = cv2.boundingRect(c)
-            best = (m["m10"] / m["m00"], m["m01"] / m["m00"], float(w))
-            best_area = area
-        return best
+            x, y, w, h = cv2.boundingRect(c)
+            x_min = min(x_min, x)
+            y_min = min(y_min, y)
+            x_max = max(x_max, x + w)
+            y_max = max(y_max, y + h)
+            m00_total += m["m00"]
+            m10_total += m["m10"]
+            m01_total += m["m01"]
+
+        if abs(m00_total) < 1e-9:
+            return None
+
+        u = m10_total / m00_total
+        v = m01_total / m00_total
+        w_px = float(x_max - x_min)
+        return (u, v, w_px)
 
 
 class YoloDetector:
