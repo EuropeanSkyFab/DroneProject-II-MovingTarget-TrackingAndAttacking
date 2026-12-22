@@ -209,6 +209,10 @@ class CenterNode(Node):
         # 落在同一条边界上（实测出现过 2.9 m 间距，落在 6 m 危险圈内）。
         # 对每条含邻居的边界让出该距离，相邻子区之间因此留出 2×8 = 16 m。
         self.PATROL_BAND_MARGIN = 8.0
+        # ATTACK / INTERCEPT 的水平围栏：沿用演习区（PATROL_SIZE × PATROL_SIZE，
+        # 中心 PATROL_CENTER）。目标点越出围栏时夹回「围栏内 1 m」，让飞机回到围栏内，
+        # 目标重新进围栏后再继续攻击，避免一路追出去触发 PX4 geofence。
+        self.FENCE_BACKOFF = 1.0
         self._patrol_wp = {}          # {drone_id: (x, y, z)}
         self._patrol_reach_t = {}     # {drone_id: 到达航点时刻}
         self._patrol_log_t = {}       # {drone_id: 上次状态行时刻}
@@ -297,7 +301,24 @@ class CenterNode(Node):
                 # 这里用 warn，且加 throttle
                 self.get_logger().warn(f"[{drone_id}] 目标高度过低，强制拉高至 {self.MIN_ALT + 0.1:.1f}m", throttle_duration_sec=2.0)
         # ================================================================
-                
+
+        # 3. ATTACK / INTERCEPT 的水平围栏：越过就夹回围栏内
+        #    （演习区：中心 PATROL_CENTER，边长 PATROL_SIZE；夹回边界内 FENCE_BACKOFF 米）
+        if current_mode in ("ATTACK", "INTERCEPT"):
+            cx, cy = self.PATROL_CENTER
+            half = self.PATROL_SIZE / 2.0 - self.FENCE_BACKOFF
+            px = out_msg.pose.position.x
+            py = out_msg.pose.position.y
+            nx = min(max(px, cx - half), cx + half)
+            ny = min(max(py, cy - half), cy + half)
+            if (nx, ny) != (px, py):
+                out_msg.pose.position.x = nx
+                out_msg.pose.position.y = ny
+                self.get_logger().warn(
+                    f"[{drone_id}] {current_mode} 目标越出围栏 ({px:.1f}, {py:.1f})，"
+                    f"夹回 ({nx:.1f}, {ny:.1f})，回围栏内继续攻击",
+                    throttle_duration_sec=2.0)
+
         self.fmu_pubs[drone_id].publish(out_msg)
 
 
