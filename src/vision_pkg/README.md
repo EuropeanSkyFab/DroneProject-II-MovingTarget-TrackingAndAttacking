@@ -49,6 +49,8 @@ ros2 launch vision_pkg vision_node.launch.py
 | `target_real_width` | `1.39` | 目标真实宽度（米），见下方"标定" |
 | `ground_z` | `0.0` | 地面投影时的目标平面高度 |
 | `camera_mount_roll/pitch/yaw` | `0.95993109 / 0.0 / -1.57079633` | 相机安装外参，见下方 |
+| `min_area` | `50` | 红色连通域最小面积，须小于另一侧机翼(~110px)以保留两侧机翼 |
+| `min_box_px` | `8` | 尺寸估距最小像素框宽防护 |
 | `process_mode` | `round_robin` | `round_robin`（省算力）/ `parallel` |
 | `per_stream_hz` | `10.0` | round_robin 下每路处理频率 |
 
@@ -62,6 +64,18 @@ ros2 launch vision_pkg vision_node.launch.py
 
 **本项目的靶机在空中飞行（如 5.5 m），默认必须用 `size` 模式。** `ground` 模式对空中目标会得到
 `z=ground_z` 的错误结果（射线穿过目标打到地面，距离算成 ~2 倍）。
+
+### `w_px` 的口径（重要，标定必须按同口径）
+
+`size` 模式的公式是 `距离 = fx × target_real_width / w_px`，其中 `w_px` 是**检测器返回的像素宽度**：
+
+- 颜色检测（`detector_type:=color`，默认）：`w_px` = **同一目标全部红色连通域合并后的外接框宽**
+  （整机红框，非单侧机翼）。固定翼只有机翼是红色、左右机翼被机身隔开，检测器会把两侧机翼合并，
+  质心取全部红色像素的质心。所以 `target_real_width` 应对应**整机翼展 1.39 m**。
+- YOLO 检测（`detector_type:=yolo`）：`w_px` = 置信度最高目标框的宽，口径与训练标注一致。
+
+> 若颜色检测只取"单个最大连通域"，会拿到单侧机翼宽度（实测 42 px），而 `target_real_width=1.39`
+> 是整机翼展（74 px），距离会被高估约 1.66 倍（2026-12-22 §7 实测）。本实现已改为合并整机外框。
 
 ## 相机安装外参 `camera_mount_rpy` 语义
 
