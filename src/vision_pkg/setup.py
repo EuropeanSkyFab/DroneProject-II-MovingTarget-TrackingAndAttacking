@@ -4,7 +4,7 @@ package_name = 'vision_pkg'
 
 setup(
     name=package_name,
-    version='0.1.0',
+    version='0.2.0',
     packages=[package_name],
     data_files=[
         ('share/ament_index/resource_index/packages',
@@ -17,7 +17,7 @@ setup(
     zip_safe=True,
     maintainer='vision',
     maintainer_email='user@todo.todo',
-    description='课题二 机载视觉模块',
+    description='课题二 机载视觉模块（第二版：双摄两级）',
     license='Apache-2.0',
     entry_points={
         'console_scripts': [

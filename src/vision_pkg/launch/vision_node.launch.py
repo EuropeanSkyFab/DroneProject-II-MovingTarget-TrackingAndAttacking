@@ -1,9 +1,9 @@
-# 机载视觉节点一键启动
+# 机载视觉节点一键启动（第二版：双摄两级）
 # 启动命令（严禁 ros2 run）：ros2 launch vision_pkg vision_node.launch.py
 #
-# 所有关键标量参数均已做成 launch 参数，可直接在命令行覆盖，例如：
-#   ros2 launch vision_pkg vision_node.launch.py distance_mode:=ground target_real_width:=1.39
-#   ros2 launch vision_pkg vision_node.launch.py camera_mount_roll:=0.95993109 camera_mount_yaw:=-1.57079633
+# 覆盖示例：
+#   ros2 launch vision_pkg vision_node.launch.py model_path:=/path/uav_cls.pt conf_thres:=0.5
+#   ros2 launch vision_pkg vision_node.launch.py gimbal_enabled:=false
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
@@ -12,28 +12,33 @@ from launch_ros.actions import Node
 
 def generate_launch_description():
     return LaunchDescription([
-        # ---- 检测后端 ----
-        DeclareLaunchArgument('detector_type', default_value='color'),     # 'color' / 'yolo'
-        DeclareLaunchArgument('yolo_model_path', default_value='yolov8n.pt'),
-        DeclareLaunchArgument('yolo_conf', default_value='0.4'),
-        DeclareLaunchArgument('yolo_target_class', default_value='-1'),    # -1 不限类别
-        # ---- 测距模式 ----
-        # 空中目标是本项目常态场景，默认走尺寸估距 size；贴地目标用 ground
-        DeclareLaunchArgument('distance_mode', default_value='size'),      # size / ground / auto
-        DeclareLaunchArgument('target_real_width', default_value='1.39'),  # 红靶固定翼翼展(米)
-        DeclareLaunchArgument('ground_z', default_value='0.0'),            # 目标所在平面高度
-        # ---- 相机安装外参（弧度，ZYX 欧拉角）----
-        # 默认对齐仿真 x500_down_cam：前斜下视（光轴从垂直朝下前倾 35°，即 roll≈55°）
-        DeclareLaunchArgument('camera_mount_roll', default_value='0.95993109'),
-        DeclareLaunchArgument('camera_mount_pitch', default_value='0.0'),
-        DeclareLaunchArgument('camera_mount_yaw', default_value='-1.57079633'),
-        # ---- 颜色检测阈值 ----
-        DeclareLaunchArgument('min_area', default_value='50'),              # 需 < 另一侧机翼面积(~110px)以保留两侧机翼
-        DeclareLaunchArgument('min_box_px', default_value='8'),            # 尺寸估距最小框宽
-        # ---- 多机与算力 ----
-        DeclareLaunchArgument('process_mode', default_value='round_robin'),  # round_robin / parallel
-        DeclareLaunchArgument('per_stream_hz', default_value='10.0'),
-        DeclareLaunchArgument('process_every_n_frames', default_value='1'),
+        # ---- 外形识别模型 ----
+        DeclareLaunchArgument('model_path', default_value='uav_cls.pt'),
+        DeclareLaunchArgument('conf_thres', default_value='0.4'),
+        # ---- 尺寸估距（按类别典型宽度，见方案 §3）----
+        DeclareLaunchArgument('fixed_wing_width', default_value='1.39'),  # 敌方固定翼翼展(m)
+        DeclareLaunchArgument('multirotor_width', default_value='0.4'),   # 敌方多旋翼轴距(m)
+        DeclareLaunchArgument('max_distance', default_value='200.0'),
+        # ---- 高精相机安装外参（弧度，ZYX）----
+        DeclareLaunchArgument('camera_high_roll', default_value='0.95993109'),
+        DeclareLaunchArgument('camera_high_pitch', default_value='0.0'),
+        DeclareLaunchArgument('camera_high_yaw', default_value='-1.57079633'),
+        # ---- 全向鱼眼 0/1 安装外参（视觉组定死：omni_0 前视 / omni_1 后视，yaw 相差 π）----
+        DeclareLaunchArgument('omni_0_roll', default_value='0.0'),
+        DeclareLaunchArgument('omni_0_pitch', default_value='0.0'),
+        DeclareLaunchArgument('omni_0_yaw', default_value='0.0'),
+        DeclareLaunchArgument('omni_1_roll', default_value='0.0'),
+        DeclareLaunchArgument('omni_1_pitch', default_value='0.0'),
+        DeclareLaunchArgument('omni_1_yaw', default_value='3.14159265'),
+        # ---- 敌我 IFF ----
+        DeclareLaunchArgument('iff_radius_px', default_value='30.0'),
+        # ---- 光流 ----
+        DeclareLaunchArgument('flow_thresh', default_value='2.0'),
+        DeclareLaunchArgument('cluster_eps', default_value='35.0'),
+        DeclareLaunchArgument('min_cluster_pts', default_value='4'),
+        # ---- 云台（视觉组接）----
+        DeclareLaunchArgument('gimbal_enabled', default_value='true'),
+        DeclareLaunchArgument('gimbal_topic', default_value='/fmu/in/gimbal_setpoint'),
 
         Node(
             package='vision_pkg',
@@ -41,24 +46,28 @@ def generate_launch_description():
             name='vision_node',
             output='screen',
             parameters=[{
-                'detector_type': LaunchConfiguration('detector_type'),
-                'yolo_model_path': LaunchConfiguration('yolo_model_path'),
-                'yolo_conf': LaunchConfiguration('yolo_conf'),
-                'yolo_target_class': LaunchConfiguration('yolo_target_class'),
-                'distance_mode': LaunchConfiguration('distance_mode'),
-                'target_real_width': LaunchConfiguration('target_real_width'),
-                'ground_z': LaunchConfiguration('ground_z'),
-                'camera_mount_roll': LaunchConfiguration('camera_mount_roll'),
-                'camera_mount_pitch': LaunchConfiguration('camera_mount_pitch'),
-                'camera_mount_yaw': LaunchConfiguration('camera_mount_yaw'),
-                'min_area': LaunchConfiguration('min_area'),
-                'min_box_px': LaunchConfiguration('min_box_px'),
-                'process_mode': LaunchConfiguration('process_mode'),
-                'per_stream_hz': LaunchConfiguration('per_stream_hz'),
-                'process_every_n_frames': LaunchConfiguration('process_every_n_frames'),
-                # 注：use_sim_time 当前全系统禁用（WSL 时钟兼容问题），不要加！
-                # 列表类参数（drone_ids / hsv_*）保持节点内默认值，如需修改在 launch 里追加：
-                # 'drone_ids': ['drone_1', 'drone_2', 'drone_3'],
+                'drone_ids': ['drone_1', 'drone_2', 'drone_3'],
+                'model_path': LaunchConfiguration('model_path'),
+                'conf_thres': LaunchConfiguration('conf_thres'),
+                'fixed_wing_width': LaunchConfiguration('fixed_wing_width'),
+                'multirotor_width': LaunchConfiguration('multirotor_width'),
+                'max_distance': LaunchConfiguration('max_distance'),
+                'camera_high_roll': LaunchConfiguration('camera_high_roll'),
+                'camera_high_pitch': LaunchConfiguration('camera_high_pitch'),
+                'camera_high_yaw': LaunchConfiguration('camera_high_yaw'),
+                'omni_0_roll': LaunchConfiguration('omni_0_roll'),
+                'omni_0_pitch': LaunchConfiguration('omni_0_pitch'),
+                'omni_0_yaw': LaunchConfiguration('omni_0_yaw'),
+                'omni_1_roll': LaunchConfiguration('omni_1_roll'),
+                'omni_1_pitch': LaunchConfiguration('omni_1_pitch'),
+                'omni_1_yaw': LaunchConfiguration('omni_1_yaw'),
+                'iff_radius_px': LaunchConfiguration('iff_radius_px'),
+                'flow_thresh': LaunchConfiguration('flow_thresh'),
+                'cluster_eps': LaunchConfiguration('cluster_eps'),
+                'min_cluster_pts': LaunchConfiguration('min_cluster_pts'),
+                'gimbal_enabled': LaunchConfiguration('gimbal_enabled'),
+                'gimbal_topic': LaunchConfiguration('gimbal_topic'),
+                # 注：use_sim_time 全系统禁用（WSL 时钟兼容问题），不要加！
             }]
         )
     ])

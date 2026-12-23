@@ -1,374 +1,398 @@
 # -*- coding: utf-8 -*-
 """
-vision_node.py —— 机载视觉模块主节点（课题二 · 接口A 提供方 · 多机集群版）
+vision_node.py —— 机载视觉节点（第二版）
 
-======================= 接口清单（严格遵守《课题二内部接口规范》最新版）=======================
+架构：球面全向光流搜索 + 高精云台外形/敌我识别（双摄两级）。
 
-【订阅】（对 drone_ids 参数里的每一架飞机，各订阅三路）
-  接口J  /drone_<id>/camera/image_raw    (sensor_msgs/msg/Image)      相机原始图像
-  接口K  /drone_<id>/camera/camera_info  (sensor_msgs/msg/CameraInfo) 相机内参
-  补充   /drone_<id>/state               (nav_msgs/msg/Odometry)      无人机自身 ENU 位姿
+  全向(omni_0/omni_1) ──光流运动检测──► 候选方位(az/el) ──云台指向──► 高精(camera_high) ──外形识别+敌我IFF+测距──► /vision/targets
+        (低分辨率/低帧率)                     (gimbal_setpoint)              (高帧/高分辨率)
 
-【发布】
-  接口A  /vision/target_pose_cov  (geometry_msgs/msg/PoseWithCovarianceStamped)
-         /vision/target_pose      (geometry_msgs/msg/PoseStamped，迁移期旧话题)
-         - 目标在 ENU 世界系下的绝对三维坐标，frame_id = "world"
-         - header.stamp 必须是【图像采集的原始时间】（分工细节文档新规），不是推理结束时间
-         - 检测不到目标时【停止发送】
-         - 检测到目标但距离不可得（射线朝天/平行地面）时，仍发布并携带高协方差，由下游取舍
-         - 位置协方差反映定位不确定度：目标越远、射线越贴地，误差越大
-         - 视觉只做"眼睛"：不计算拦截点、速度预测、偏移量
-         - 【测距模式标志】pose.pose.orientation.w（点目标姿态无物理意义，复用为置信度）：
-               w = 1.0  地面投影定位（默认，要求目标在 ground_z 平面上）
-               w = 0.5  尺寸估距定位（distance_mode 启用且已标定 target_real_width，
-                        空中目标可用，精度低于地面投影，规划模块可按需取舍）
-           orientation.x/y/z 恒为 0。
+接口：
+  订阅  /{drone}/omni_0/image_raw + camera_info   全向鱼眼 0（光流）
+        /{drone}/omni_1/image_raw + camera_info   全向鱼眼 1（光流）
+        /{drone}/camera_high/image_raw + camera_info  高精相机（外形识别）
+        /{drone}/state                            Odometry 己方 ENU 位姿（必需，敌我 IFF 依赖）
+  发布  /vision/targets                           vision_pkg_interfaces/TargetArray 多目标
+        /{drone}/fmu/in/gimbal_setpoint           vision_pkg_interfaces/GimbalSetpoint 云台指向(ENU 视线方位)
 
-【多机融合约定（接口J 补充条款）】
-  同时订阅多路视频流，但运行【单实例】检测器，采用"主从切换策略"：
-  只要任意一架无人机的画面捕获到目标，即采用【该飞机】的内参与位姿计算全局 ENU 坐标，
-  发布至 /vision/target_pose 供中枢与规划共享。
-
-【算力策略（参数 process_mode）】
-  - "round_robin"（默认）：定时器在三路图像间轮转处理，每路约 per_stream_hz(默认10)Hz。
-                          CPU/核显可跑，三路共用一个检测器实例。
-  - "parallel"            ：每路图像回调里逐帧处理（可配合 process_every_n_frames 降载）。
-                          适合有 RTX 级显卡的机器。
-============================================================================================
+时间戳铁律：header.stamp 一律用图像采集原始时间（无戳才 fallback now()）。
+坐标系：ENU（东-北-天，Z 向上），frame_id="world"，严禁模块内做 NED 转换。
 """
 
-import copy
+import math
+import threading
 
 import numpy as np
-
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
-from rclpy.parameter import Parameter
+from rclpy.executors import MultiThreadedExecutor
+
+from cv_bridge import CvBridge
 
 from sensor_msgs.msg import Image, CameraInfo
 from nav_msgs.msg import Odometry
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
-from cv_bridge import CvBridge
+from std_msgs.msg import Header
 
-from vision_pkg.geo_utils import camera_mount_matrix, pixel_to_world_cov, pixel_size_to_world
-from vision_pkg.detector import ColorBlobDetector, YoloDetector
+from vision_pkg_interfaces.msg import Target, TargetArray, GimbalSetpoint
+
+from vision_pkg.detector import ShapeClassifier
+from vision_pkg.optical_flow import OpticalFlowDetector
+from vision_pkg import geo_utils as geo
+
+
+def _k_to_np(k_list):
+    # 保持一维 9 元素，geo_utils 内部用 k[0]/k[4]/k[2]/k[5] 索引 fx/fy/cx/cy
+    return np.array(k_list, dtype=float)
 
 
 class VisionNode(Node):
     def __init__(self):
         super().__init__('vision_node')
 
-        # ------------------------------ 参数声明 ------------------------------
-        # 多机集群：飞机 ID 列表（默认三机协同）
-        self.declare_parameter('drone_ids', ['drone_1', 'drone_2', 'drone_3'])
-        self.declare_parameter('process_mode', 'round_robin')   # 'round_robin' 或 'parallel'
-        self.declare_parameter('per_stream_hz', 10.0)           # round_robin 模式下每路处理频率
-        self.declare_parameter('detector_type', 'color')        # 'color' 或 'yolo'
-        self.declare_parameter('ground_z', 0.0)                 # 目标所在平面高度（地面为 0）
-        self.declare_parameter('process_every_n_frames', 1)     # parallel 模式下降载用
-        # 测距模式（空中目标是本项目常态场景，默认走尺寸估距）
-        #   'size'  : 尺寸估距（空中目标可用，需标定 target_real_width）——默认
-        #   'ground': 强制地面投影（仅适用贴地目标）
-        #   'auto'  : 设置了 target_real_width 时用 size，否则 ground
-        self.declare_parameter('distance_mode', 'size')
-        # 目标真实宽度（米）。默认 1.39 = 红靶固定翼(red_target_uav)翼展。
-        # 正对/俯视机翼时取翼展 1.39；侧对时机翼不可见、需按机身长重新标定。
-        self.declare_parameter('target_real_width', 1.39)
-        # 迁移期兼容：新话题发 PoseWithCovarianceStamped，旧话题继续发 PoseStamped。
-        self.declare_parameter('publish_legacy', True)
-        self.declare_parameter('cov_topic', '/vision/target_pose_cov')
-        self.declare_parameter('legacy_topic', '/vision/target_pose')
-        # 颜色检测阈值（默认红色靶机，HSV 双区间）
-        self.declare_parameter('hsv_lower1', [0, 120, 70])
-        self.declare_parameter('hsv_upper1', [10, 255, 255])
-        self.declare_parameter('hsv_lower2', [170, 120, 70])
-        self.declare_parameter('hsv_upper2', [180, 255, 255])
-        # 颜色连通域最小面积。固定翼靶机只有机翼是红色，左右机翼被机身隔开，
-        # 较小一侧机翼约 100px；默认 200 会把另一侧机翼滤掉，导致尺寸估距只拿到
-        # 单侧机翼宽度、距离高估（§7）。故降到 50 以保留两侧机翼，再在检测器里合并。
-        self.declare_parameter('min_area', 50)
-        self.declare_parameter('min_box_px', 8)             # 尺寸估距最小像素框宽防护（P1）
-        self.declare_parameter('detector_ready', True)      # 检测器就绪状态（P2 可查）
-        # YOLO 配置
-        self.declare_parameter('yolo_model_path', 'yolov8n.pt')
-        self.declare_parameter('yolo_conf', 0.4)
-        self.declare_parameter('yolo_target_class', -1)
-        # 相机安装外参（弧度，ZYX 欧拉角顺序）。
-        # 默认对齐仿真 x500_down_cam：前斜下视（光轴从垂直朝下再前倾 35°，即 roll=55°）：
-        #   roll=0.95993109 rad(≈55°)、pitch=0、yaw=-1.57079633 rad(=-90°)
-        self.declare_parameter('camera_mount_roll', 0.95993109)
-        self.declare_parameter('camera_mount_pitch', 0.0)
-        self.declare_parameter('camera_mount_yaw', -1.57079633)
+        # ---------------- 参数 ----------------
+        p = lambda name, default: self.declare_parameter(name, default)
 
-        p = self.get_parameter
-        self.drone_ids = list(p('drone_ids').value)
-        self.process_mode = p('process_mode').value
-        self.per_stream_hz = p('per_stream_hz').value
-        self.ground_z = p('ground_z').value
-        self.frame_skip = p('process_every_n_frames').value
-        self.distance_mode = p('distance_mode').value
-        self.target_real_width = p('target_real_width').value
-        self.min_box_px = p('min_box_px').value
-        self.publish_legacy = bool(p('publish_legacy').value)
-        self.cov_topic = str(p('cov_topic').value)
-        self.legacy_topic = str(p('legacy_topic').value)
-        self.R_bc = camera_mount_matrix(
-            p('camera_mount_roll').value,
-            p('camera_mount_pitch').value,
-            p('camera_mount_yaw').value)
+        self.drone_ids = p('drone_ids', ['drone_1', 'drone_2', 'drone_3']).value
 
-        # ------------------------------ 检测器（全集群单实例） ------------------------------
-        detector_type = p('detector_type').value
-        self.detector_ready = True
-        if detector_type == 'yolo':
-            self.detector = YoloDetector(
-                model_path=p('yolo_model_path').value,
-                conf_thres=p('yolo_conf').value,
-                target_class=p('yolo_target_class').value)
-            if not self.detector.available:
-                self.detector_ready = False
-                self.set_parameters([Parameter('detector_ready', value=False)])
-                self.get_logger().error(
-                    'YOLO 初始化失败（未安装 ultralytics 或模型路径错误），'
-                    '节点将收图但不产出。可改用 -p detector_type:=color')
-        else:
-            self.detector = ColorBlobDetector(
-                hsv_lower1=tuple(p('hsv_lower1').value),
-                hsv_upper1=tuple(p('hsv_upper1').value),
-                hsv_lower2=tuple(p('hsv_lower2').value),
-                hsv_upper2=tuple(p('hsv_upper2').value),
-                min_area=p('min_area').value)
-        self.get_logger().info(f'检测后端: {detector_type} | 处理模式: {self.process_mode}')
+        # 高精外形识别
+        self.model_path = p('model_path', 'uav_cls.pt').value
+        self.conf_thres = p('conf_thres', 0.4).value
+        # 类别 -> 目标真实宽度(米)，用于尺寸估距（按类别查表，见方案 §3）
+        self.class_width = {
+            ShapeClassifier.CLASS_FIXED_WING: p('fixed_wing_width', 1.39).value,
+            ShapeClassifier.CLASS_MULTIROTOR: p('multirotor_width', 0.4).value,
+        }
+        self.max_distance = p('max_distance', 200.0).value
 
-        # ------------------------------ 每架飞机的状态缓存 ------------------------------
-        # drones[drone_id] = {'info': CameraInfo, 'state': Odometry,
-        #                     'image': Image, 'last_stamp': (sec, nanosec), 'frames': int}
-        self.drones = {d: {'info': None, 'state': None, 'image': None,
-                           'last_stamp': None, 'frames': 0} for d in self.drone_ids}
+        # 高精相机安装外参（ZYX 欧拉角，弧度）
+        self.R_bc_high = geo.camera_mount_matrix(
+            p('camera_high_roll', 0.95993109).value,
+            p('camera_high_pitch', 0.0).value,
+            p('camera_high_yaw', -1.57079633).value)
 
-        self.bridge = CvBridge()
+        # 全向鱼眼 0/1 安装外参（视觉组定死：omni_0 前视、omni_1 后视，yaw 相差 π，按实际安装微调 roll/pitch）
+        self.R_bc_omni = {
+            0: geo.camera_mount_matrix(
+                p('omni_0_roll', 0.0).value,
+                p('omni_0_pitch', 0.0).value,
+                p('omni_0_yaw', 0.0).value),
+            1: geo.camera_mount_matrix(
+                p('omni_1_roll', 0.0).value,
+                p('omni_1_pitch', 0.0).value,
+                p('omni_1_yaw', math.pi).value),
+        }
 
-        # ------------------------------ 订阅（每架飞机三路） ------------------------------
+        # 敌我 IFF：己方投影邻域半径（像素）
+        self.iff_radius_px = p('iff_radius_px', 30.0).value
+
+        # 光流
+        self.flow_cfg = {
+            'flow_thresh': p('flow_thresh', 2.0).value,
+            'cluster_eps': p('cluster_eps', 35.0).value,
+            'min_cluster_pts': p('min_cluster_pts', 4).value,
+        }
+
+        # 云台（视觉组接）
+        self.gimbal_enabled = p('gimbal_enabled', True).value
+        self.gimbal_topic = p('gimbal_topic', '/fmu/in/gimbal_setpoint').value
+
+        # ---------------- 状态 ----------------
+        self._bridge = CvBridge()
+        self._lock = threading.Lock()
+
+        # 检测器（单例，模型只加载一次）
+        self.classifier = ShapeClassifier(self.model_path, self.conf_thres)
+        if not self.classifier.available:
+            self.get_logger().warn(
+                f'[vision] 外形识别模型未就绪(model_path={self.model_path})，'
+                f'请确认已 pip install ultralytics 且权重存在；期间仅光流候选、无外形/敌我输出')
+
+        # 光流检测器：每全向相机一个（有状态）
+        self._flow_detectors = {}
+
+        # 位姿缓存：drone_id -> (position(np3), quat(np4 x,y,z,w))
+        self._poses = {}
+
+        # 相机内参缓存：cam_key -> np(3,3)
+        self._K = {}
+
+        # 目标缓存：drone_id -> [Target]（全向候选 / 高精确认，统一发布到 /vision/targets）
+        self._omni_targets = {}
+        self._high_targets = {}
+
+        # 跟踪器状态：track_id -> {pos, last_pos, last_time, class_id, source}
+        self._tracks = {}
+        self._next_track_id = 0
+
+        # ---------------- 发布 ----------------
+        self.targets_pub = self.create_publisher(TargetArray, '/vision/targets', 10)
+        self.gimbal_pubs = {}
+        if self.gimbal_enabled:
+            for drone_id in self.drone_ids:
+                topic = f'/{drone_id}{self.gimbal_topic}'
+                self.gimbal_pubs[drone_id] = self.create_publisher(GimbalSetpoint, topic, 10)
+
+        # ---------------- 订阅 ----------------
+        self._setup_subscriptions()
+
+        # 检测器就绪状态（供 ros2 param 排查，沿用第一版约定）
+        self.declare_parameter('detector_ready', self.classifier.available)
+
+        self.get_logger().info(
+            f'[vision] 第二版已启动 | 外形识别: {"就绪" if self.classifier.available else "未就绪"} '
+            f'| 无人机: {self.drone_ids} | 双摄: omni_0/omni_1 + camera_high | 云台: {"接" if self.gimbal_enabled else "不接"}')
+
+    # ------------------------------------------------------------------
+    def _setup_subscriptions(self):
         for drone_id in self.drone_ids:
+            # 全向鱼眼 0/1（光流）
+            for i in (0, 1):
+                cam_key = f'{drone_id}/omni_{i}'
+                self._flow_detectors[cam_key] = OpticalFlowDetector(**self.flow_cfg)
+                self.create_subscription(
+                    Image, f'/{drone_id}/omni_{i}/image_raw',
+                    lambda m, d=drone_id, c=cam_key: self._omni_cb(m, d, c), 5)
+                self.create_subscription(
+                    CameraInfo, f'/{drone_id}/omni_{i}/camera_info',
+                    lambda m, c=cam_key: self._cinfo_cb(m, c), 5)
+            # 高精相机（外形识别）
+            cam_key = f'{drone_id}/camera_high'
             self.create_subscription(
-                Image, f'/{drone_id}/camera/image_raw',
-                self._make_image_cb(drone_id), qos_profile_sensor_data)
+                Image, f'/{drone_id}/camera_high/image_raw',
+                lambda m, d=drone_id, c=cam_key: self._high_cb(m, d, c), 5)
             self.create_subscription(
-                CameraInfo, f'/{drone_id}/camera/camera_info',
-                self._make_info_cb(drone_id), qos_profile_sensor_data)
+                CameraInfo, f'/{drone_id}/camera_high/camera_info',
+                lambda m, c=cam_key: self._cinfo_cb(m, c), 5)
+            # 己方位姿
             self.create_subscription(
                 Odometry, f'/{drone_id}/state',
-                self._make_state_cb(drone_id), 10)
+                lambda m, d=drone_id: self._state_cb(m, d), 5)
 
-        # ------------------------------ 发布（接口A，唯一出口） ------------------------------
-        # 新话题带协方差和测距模式；旧话题在迁移期继续发 PoseStamped。
-        self.target_pub = self.create_publisher(
-            PoseWithCovarianceStamped, self.cov_topic, 10)
-        self.legacy_pub = None
-        if self.publish_legacy:
-            self.legacy_pub = self.create_publisher(
-                PoseStamped, self.legacy_topic, 10)
+    # ------------------------------------------------------------------
+    def _cinfo_cb(self, msg, cam_key):
+        with self._lock:
+            self._K[cam_key] = _k_to_np(msg.k)
 
-        # ------------------------------ round_robin 轮转定时器 ------------------------------
-        self._rr_index = 0
-        if self.process_mode == 'round_robin':
-            n = max(len(self.drone_ids), 1)
-            period = 1.0 / max(self.per_stream_hz * n, 1.0)
-            self.create_timer(period, self.round_robin_tick)
-            self.get_logger().info(
-                f'轮转处理: {n} 路 x {self.per_stream_hz}Hz (定时器 {1.0/period:.1f}Hz)')
+    def _state_cb(self, msg, drone_id):
+        q = msg.pose.pose.orientation
+        with self._lock:
+            self._poses[drone_id] = (
+                np.array([msg.pose.pose.position.x,
+                          msg.pose.pose.position.y,
+                          msg.pose.pose.position.z]),
+                np.array([q.x, q.y, q.z, q.w]))
 
-        self.get_logger().info(
-            f'vision_node 已启动：集群 {self.drone_ids}，发布 {self.cov_topic}；旧话题 {self.legacy_topic} publish_legacy={self.publish_legacy}')
+    # ------------------------------------------------------------------
+    def _omni_cb(self, msg, drone_id, cam_key):
+        """全向层：光流运动检测 -> 候选方位 -> 发布低置信候选(source=OMNI) + 云台指向。"""
+        try:
+            gray = self._bridge.imgmsg_to_cv2(msg, 'mono8')
+        except Exception as e:
+            self.get_logger().warn(f'[omni] 图像转换失败 {cam_key}: {e}', throttle_duration_sec=5.0)
+            return
 
-        # P2：检测器健康检查，不可用时定期重复告警（避免『坏了』与『无目标』无法区分）
-        self.create_timer(30.0, self._detector_health_check)
+        flow = self._flow_detectors.get(cam_key)
+        if flow is None:
+            return
+        candidates = flow.process(gray)
 
-    def _detector_health_check(self):
-        if not self.detector_ready:
-            self.get_logger().error(
-                '检测器仍不可用（YOLO 未就绪）：节点持续收图但不产出。'
-                '请检查 ultralytics 安装与 yolo_model_path，或改用 detector_type:=color')
-
-    # ------------------------------ 回调工厂（闭包绑定 drone_id） ------------------------------
-    def _make_image_cb(self, drone_id):
-        def cb(msg):
-            entry = self.drones[drone_id]
-            entry['frames'] += 1
-            if self.process_mode == 'parallel':
-                # parallel：逐帧处理（可按 frame_skip 降载）
-                if entry['frames'] % max(self.frame_skip, 1) != 0:
-                    return
-                self.process_frame(drone_id, msg)
+        omni_targets = []
+        best_bearing = None  # (n_pts, az, el)：云台指向取运动点最多的候选
+        if candidates:
+            K = self._K.get(cam_key)
+            R_bc = self.R_bc_omni.get(int(cam_key.rsplit('_', 1)[1]))
+            pose = self._poses.get(drone_id)
+            if K is None or R_bc is None or pose is None:
+                # 内参/外参/位姿未就绪，只打印一次（throttle）
+                self.get_logger().debug(f'[omni] 等待内参/位姿 {cam_key}', throttle_duration_sec=10.0)
             else:
-                # round_robin：只缓存最新帧（深拷贝），由定时器统一调度
-                entry['image'] = copy.deepcopy(msg)
-        return cb
+                pos, quat = pose
+                R_wb = geo.quat_to_matrix(*quat)
+                for (cx, cy, mean_motion, n_pts) in candidates:
+                    d_cam = geo.omni_pixel_to_ray(cx, cy, K)
+                    if d_cam is None:
+                        continue
+                    d_world = R_wb @ (R_bc @ d_cam)
+                    az, el = geo.ray_to_bearing(d_world)
+                    if best_bearing is None or n_pts > best_bearing[0]:
+                        best_bearing = (n_pts, az, el)
+                    omni_targets.append(self._to_omni_target(n_pts, pos, d_world, msg.header.stamp))
 
-    def _make_info_cb(self, drone_id):
-        def cb(msg):
-            self.drones[drone_id]['info'] = copy.deepcopy(msg)
-        return cb
+        with self._lock:
+            self._omni_targets[drone_id] = omni_targets
 
-    def _make_state_cb(self, drone_id):
-        def cb(msg):
-            self.drones[drone_id]['state'] = copy.deepcopy(msg)
-        return cb
+        if self.gimbal_enabled and best_bearing is not None:
+            _, az, el = best_bearing
+            self._publish_gimbal(drone_id, msg.header.stamp, az, el)
 
-    # ------------------------------ round_robin 调度 ------------------------------
-    def round_robin_tick(self):
-        drone_id = self.drone_ids[self._rr_index % len(self.drone_ids)]
-        self._rr_index += 1
-        entry = self.drones[drone_id]
-        msg = entry['image']
-        if msg is None:
+        self._publish_targets(msg.header.stamp)
+
+    def _to_omni_target(self, n_pts, pos, d_world, stamp):
+        """全向候选 -> Target（仅有方位、无距离；class=UNKNOWN，source=OMNI，低置信度）。"""
+        t = Target()
+        t.id = -1  # 全向候选不做跨帧关联，id 恒为未关联
+        t.class_id = ShapeClassifier.CLASS_UNKNOWN
+        t.source = Target.SOURCE_OMNI
+        t.confidence = min(0.5, n_pts / 20.0)  # 点越多越可信，封顶 0.5（全向层不做外形/敌我分类）
+        # 无距离信息：沿视线假设 100m 占位，巨大协方差表示"仅方位、位置不可靠"
+        world = np.array(pos, dtype=float) + 100.0 * d_world
+        t.position.x, t.position.y, t.position.z = float(world[0]), float(world[1]), float(world[2])
+        t.velocity.x = t.velocity.y = t.velocity.z = 0.0
+        cov = np.zeros((6, 6))
+        cov[0, 0] = cov[1, 1] = cov[2, 2] = 1e6
+        t.covariance = [float(cov[i, j]) for i in range(6) for j in range(6)]
+        t.stamp = stamp
+        return t
+
+    def _publish_gimbal(self, drone_id, stamp, az, el):
+        pub = self.gimbal_pubs.get(drone_id)
+        if pub is None:
             return
-        # 跳过已经处理过的同一帧（相机比轮转慢时会重复）
-        stamp = (msg.header.stamp.sec, msg.header.stamp.nanosec)
-        if stamp == entry['last_stamp']:
-            return
-        entry['last_stamp'] = stamp
-        self.process_frame(drone_id, msg)
+        g = GimbalSetpoint()
+        g.header.stamp = stamp
+        g.header.frame_id = 'world'
+        g.azimuth = float(az)
+        g.elevation = float(el)
+        pub.publish(g)
 
-    # ------------------------------ 核心流水线：一路图像 -> 可能发布一个目标 ------------------------------
-    def process_frame(self, drone_id, image_msg):
-        entry = self.drones[drone_id]
+    def _publish_targets(self, stamp):
+        """合并全向候选 + 高精确认，统一发布 /vision/targets（source 字段区分来源）。"""
+        with self._lock:
+            targets = [t for lst in self._omni_targets.values() for t in lst]
+            targets += [t for lst in self._high_targets.values() for t in lst]
+        arr = TargetArray()
+        arr.header = Header()
+        arr.header.stamp = stamp
+        arr.header.frame_id = 'world'
+        arr.targets = targets
+        self.targets_pub.publish(arr)
 
-        # 前置条件：该飞机的内参和位姿缺一不可
-        if entry['info'] is None:
-            self.get_logger().warn(
-                f'[{drone_id}] 等待 camera_info（接口K）...', throttle_duration_sec=2.0)
-            return
-        if entry['state'] is None:
-            self.get_logger().warn(
-                f'[{drone_id}] 等待无人机位姿 /state ...', throttle_duration_sec=2.0)
-            return
-
-        # 0) 图像合法性检查（P0 修复：零尺寸/空数据会击穿 cv2.cvtColor 的断言，使整个节点退出）
-        if image_msg.width <= 0 or image_msg.height <= 0 or not image_msg.data:
-            self.get_logger().error(
-                f'[{drone_id}] 收到非法图像 {image_msg.width}x{image_msg.height}，丢弃',
-                throttle_duration_sec=2.0)
-            return
-
-        # 1) ROS Image -> OpenCV BGR
+    # ------------------------------------------------------------------
+    def _high_cb(self, msg, drone_id, cam_key):
+        """高精层：外形识别 + 敌我 IFF + 测距 + 跟踪 -> 更新高精目标并发布 /vision/targets。"""
         try:
-            cv_image = self.bridge.imgmsg_to_cv2(image_msg, desired_encoding='bgr8')
+            bgr = self._bridge.imgmsg_to_cv2(msg, 'bgr8')
         except Exception as e:
-            self.get_logger().error(f'[{drone_id}] 图像转换失败: {e}', throttle_duration_sec=2.0)
+            self.get_logger().warn(f'[high] 图像转换失败 {cam_key}: {e}', throttle_duration_sec=5.0)
             return
 
-        # 2) 2D 检测（主从切换：这路没目标就直接返回，等下一路）
-        #    detect_with_size 额外给出像素宽度，供"尺寸估距"模式使用
-        #    P0 修复：检测调用整体包 try，单帧异常只丢这一帧，不影响节点存活
-        try:
-            result = self.detector.detect_with_size(cv_image)
-        except Exception as e:
-            self.get_logger().error(
-                f'[{drone_id}] 检测异常，已跳过该帧: {e}', throttle_duration_sec=2.0)
+        K = self._K.get(cam_key)
+        pose = self._poses.get(drone_id)
+        if K is None or pose is None:
+            self.get_logger().debug(f'[high] 等待内参/位姿 {cam_key}', throttle_duration_sec=10.0)
             return
-        if result is None:
-            self.get_logger().info(f'[{drone_id}] 画面无目标', throttle_duration_sec=5.0)
-            return
-        u, v, w_px = result
+        pos, quat = pose
 
-        # 3) 用【这架飞机】的内参 + 位姿做 2D -> 3D 定位
-        pose = entry['state'].pose.pose
-        q = pose.orientation
-        pos = pose.position
+        dets = self.classifier.detect_all(bgr)
+        out_targets = []
+        stamp = msg.header.stamp
 
-        # 测距模式选择（回应规划组反馈：投影法在部分场景距离算不出来）
-        use_size = (self.distance_mode == 'size'
-                    or (self.distance_mode == 'auto' and self.target_real_width > 0.0))
-        confidence = 1.0
-        if use_size and w_px > 0.0:
-            # P1 修复：极小框会让 d=fx*W/w_px 发散，配合朝下相机得到『地下』目标点，直接丢弃
-            if w_px < self.min_box_px:
-                self.get_logger().warn(
-                    f'[{drone_id}] 目标框过小({w_px:.1f}px < {self.min_box_px}px)，'
-                    '尺寸估距不可靠，本帧丢弃', throttle_duration_sec=2.0)
-                return
-            # 尺寸估距：distance = fx * 真实宽度 / 像素宽度，空中目标也可定位
-            world_xyz = pixel_size_to_world(
-                u, v, w_px, entry['info'].k,
-                (pos.x, pos.y, pos.z), (q.x, q.y, q.z, q.w),
-                self.R_bc, self.target_real_width)
-            if world_xyz is None:
-                self.get_logger().warn(
-                    f'[{drone_id}] 尺寸估距失败（内参无效），本帧丢弃',
-                    throttle_duration_sec=2.0)
-                return
-            confidence = 0.5  # 标志位：尺寸估距，精度低于地面投影
-            # 协方差估计：距离 d 的相对误差主要来自像素宽度误差(约2px)
-            d = entry['info'].k[0] * self.target_real_width / w_px
-            var_lat = (2.0 / entry['info'].k[0] * d) ** 2      # 横向（角度）误差
-            var_dep = (d * 2.0 / w_px) ** 2                    # 深度（测距）误差
-            cov = np.zeros((6, 6))
-            cov[0, 0] = cov[1, 1] = var_lat
-            cov[2, 2] = var_dep
-            cov[3, 3] = cov[4, 4] = cov[5, 5] = 1.0
-            valid = True
-            mode_tag = 'size'
-        else:
-            # 地面投影（附带位置协方差；仅适用贴地目标，空中目标会得到错误的 z=ground_z）
-            world_xyz, cov, valid = pixel_to_world_cov(
-                u, v,
-                entry['info'].k,
-                (pos.x, pos.y, pos.z),
-                (q.x, q.y, q.z, q.w),
-                self.R_bc,
-                ground_z=self.ground_z)
-            mode_tag = 'ground'
-            self.get_logger().warn(
-                f'[{drone_id}] 当前为地面投影模式，仅适用于贴地目标；'
-                '空中目标请用 distance_mode:=size 并标定 target_real_width',
-                throttle_duration_sec=5.0)
-            if not valid:
-                self.get_logger().warn(
-                    f'[{drone_id}] 射线朝天/平行地面或内参无效，距离不可得，'
-                    '发布高不确定度结果',
-                    throttle_duration_sec=2.0)
+        for (cx, cy, w, h, cls_id, conf) in dets:
+            own_id = None
+            # 敌我 IFF：己方无人机位姿投影回本机图像，命中邻域则确定为己方并返回具体队友 id
+            iff_id = self._apply_iff(drone_id, (cx, cy), K, pos, quat)
+            if iff_id is not None:
+                cls_id = ShapeClassifier.CLASS_OWN_UAV
+                own_id = iff_id
+            elif cls_id == ShapeClassifier.CLASS_OWN_UAV:
+                # YOLO 判为己方但 IFF 几何未命中：敌我判定以 IFF 为准，降级为未知
+                cls_id = ShapeClassifier.CLASS_UNKNOWN
 
-        # 4) 组装并发布 PoseWithCovarianceStamped
-        out = PoseWithCovarianceStamped()
-        # 新规铁律：时间戳必须是【图像采集的原始时间】，不是推理结束时间
-        if image_msg.header.stamp.sec == 0 and image_msg.header.stamp.nanosec == 0:
-            out.header.stamp = self.get_clock().now().to_msg()  # 上游没打戳才兜底
-        else:
-            out.header.stamp = image_msg.header.stamp
-        out.header.frame_id = 'world'
-        out.pose.pose.position.x = world_xyz[0]
-        out.pose.pose.position.y = world_xyz[1]
-        out.pose.pose.position.z = world_xyz[2]
-        # orientation.w 复用为测距模式置信度标志：1.0=地面投影 0.5=尺寸估距
-        out.pose.pose.orientation.w = confidence
-        out.pose.covariance = [float(x) for x in cov.flatten()]
-        self.target_pub.publish(out)
+            # 己方目标：直接用该队友的己方已知位姿，不做单目测距
+            if cls_id == ShapeClassifier.CLASS_OWN_UAV:
+                opos = self._poses[own_id][0] if own_id in self._poses else None
+                if opos is None:
+                    continue
+                world = tuple(opos.tolist())
+                cov = np.zeros((6, 6))
+                cov[0, 0] = cov[1, 1] = cov[2, 2] = 1.0
+            else:
+                width = self.class_width.get(cls_id)
+                if width is None or width <= 0.0:
+                    continue  # 未知类别宽度，无法测距
+                world = geo.pixel_size_to_world(cx, cy, w, K, tuple(pos), tuple(quat),
+                                                self.R_bc_high, width, self.max_distance)
+                if world is None:
+                    continue
+                # 粗略协方差：距离越远越大（骨架用简化估计）
+                d = float(np.linalg.norm(np.array(world) - pos))
+                cov = np.zeros((6, 6))
+                cov[0, 0] = cov[1, 1] = cov[2, 2] = (0.05 * d) ** 2
 
-        # 迁移期旧消息：字段和旧接口一致，orientation.w 仍给 1.0。
-        if self.legacy_pub is not None:
-            legacy = PoseStamped()
-            legacy.header = out.header
-            legacy.pose.position.x = world_xyz[0]
-            legacy.pose.position.y = world_xyz[1]
-            legacy.pose.position.z = world_xyz[2]
-            legacy.pose.orientation.w = 1.0
-            self.legacy_pub.publish(legacy)
+            out_targets.append(self._to_target(cls_id, conf, world, cov, stamp))
 
-        self.get_logger().info(
-            f'[{drone_id}] 捕获目标({mode_tag}) -> ENU: x={world_xyz[0]:.2f}, '
-            f'y={world_xyz[1]:.2f}, z={world_xyz[2]:.2f}',
-            throttle_duration_sec=1.0)
+        # 跟踪 + 速度估计
+        self._update_tracks(out_targets, stamp)
+        with self._lock:
+            self._high_targets[drone_id] = out_targets
+        self._publish_targets(stamp)
+
+    def _apply_iff(self, drone_id, px, K, pos, quat):
+        """敌我 IFF：检查 (cx,cy) 附近是否有己方无人机投影。返回队友 drone_id 或 None。"""
+        for other_id, (opos, oquat) in self._poses.items():
+            if other_id == drone_id:
+                continue  # 不把自己（观测者）当目标
+            u, v = geo.project_world_to_pixel(tuple(opos), K, tuple(pos), tuple(quat), self.R_bc_high) or (None, None)
+            if u is None:
+                continue
+            if np.hypot(px[0] - u, px[1] - v) <= self.iff_radius_px:
+                return other_id
+        return None
+
+    def _to_target(self, cls_id, conf, world, cov, stamp):
+        t = Target()
+        t.class_id = int(cls_id)
+        t.source = Target.SOURCE_HIGH
+        t.confidence = float(conf)
+        t.position.x, t.position.y, t.position.z = float(world[0]), float(world[1]), float(world[2])
+        t.velocity.x = t.velocity.y = t.velocity.z = 0.0
+        t.covariance = [float(cov[i, j]) for i in range(6) for j in range(6)]
+        t.stamp = stamp
+        return t
+
+    # ------------------------------------------------------------------
+    def _update_tracks(self, targets, stamp):
+        """简单 IOU/最近邻关联 + 位置差分速度估计。骨架级实现。"""
+        now = stamp.sec + stamp.nanosec * 1e-9  # 用图像时间戳做 dt，避免 wall clock 与帧率不一致
+        used = set()
+        for t in targets:
+            best_id, best_d = None, 1e9
+            for tid, trk in self._tracks.items():
+                if tid in used:
+                    continue
+                d = (trk['pos'][0] - t.position.x) ** 2 + (trk['pos'][1] - t.position.y) ** 2 + (trk['pos'][2] - t.position.z) ** 2
+                if d < best_d:
+                    best_d, best_id = d, tid
+            if best_id is not None and best_d < 100.0:  # 10m 关联门限
+                trk = self._tracks[best_id]
+                dt = now - trk['last_time']
+                if dt > 1e-3:
+                    t.velocity.x = (t.position.x - trk['pos'][0]) / dt
+                    t.velocity.y = (t.position.y - trk['pos'][1]) / dt
+                    t.velocity.z = (t.position.z - trk['pos'][2]) / dt
+                t.id = best_id
+                trk.update(pos=(t.position.x, t.position.y, t.position.z), last_time=now, cls=t.class_id)
+                used.add(best_id)
+            else:
+                t.id = self._next_track_id
+                self._tracks[self._next_track_id] = {
+                    'pos': (t.position.x, t.position.y, t.position.z), 'last_time': now, 'cls': t.class_id}
+                self._next_track_id += 1
+
+        # 清理超时轨迹
+        stale = [tid for tid, trk in self._tracks.items() if now - trk['last_time'] > 2.0]
+        for tid in stale:
+            self._tracks.pop(tid, None)
 
 
 def main(args=None):
     rclpy.init(args=args)
     node = VisionNode()
+    # 多线程 executor：图像/位姿多路回调并发，修第一版 T18 单线程丢帧问题
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
+        executor.spin()
     finally:
         node.destroy_node()
         rclpy.shutdown()
