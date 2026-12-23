@@ -268,8 +268,9 @@ class CenterNode(Node):
                 f'/{drone_id}/heartbeat', 
                 10
                 )
-        # 启动定时器（20Hz）    
-        self.timer = self.create_timer(0.05, self.timer_callback)    
+        # 启动定时器（50Hz，2026-12-23 由 20Hz 提上来）    
+        # 2026-12-23：控制周期由 20 Hz（0.05 s）提到 50 Hz（0.02 s）
+        self.timer = self.create_timer(0.02, self.timer_callback)
         self.get_logger().info("中枢节点已启动，等待数据...")
         
 
