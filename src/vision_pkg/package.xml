@@ -2,8 +2,8 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>vision_pkg</name>
-  <version>0.1.0</version>
-  <description>课题二 机载视觉模块：目标检测（YOLO/颜色）+ 2D像素到3D全局ENU坐标反投影，发布 /vision/target_pose</description>
+  <version>0.2.0</version>
+  <description>课题二 机载视觉模块（第二版）：球面全向光流搜索 + 高精云台外形/敌我识别 + 双摄，发布多目标 /vision/targets</description>
   <maintainer email="user@todo.todo">vision</maintainer>
   <license>Apache-2.0</license>
 
@@ -13,6 +13,7 @@
   <depend>nav_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>cv_bridge</depend>
+  <depend>vision_pkg_interfaces</depend>
 
   <export>
     <build_type>ament_python</build_type>

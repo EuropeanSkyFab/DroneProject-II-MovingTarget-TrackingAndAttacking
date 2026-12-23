@@ -216,3 +216,57 @@ def pixel_to_world(u, v, camera_info_k, drone_position, drone_quaternion,
         u, v, camera_info_k, drone_position, drone_quaternion, R_bc,
         ground_z=ground_z)
     return pos if valid else None
+
+
+def project_world_to_pixel(world_xyz, camera_info_k, drone_position, drone_quaternion, R_bc):
+    """
+    世界坐标 -> 相机像素（正投影）。用于敌我 IFF：把己方无人机位姿投影回本机图像，
+    判断某个检测候选是否落在"己方投影邻域"内，从而排除己方、避免误当敌方。
+
+    返回 (u, v)；目标在相机后方或内参无效时返回 None。
+    """
+    k = camera_info_k
+    fx, fy, cx, cy = k[0], k[4], k[2], k[5]
+    if fx <= 1e-9 or fy <= 1e-9:
+        return None
+    p_world = np.array(world_xyz, dtype=float)
+    p0 = np.array(drone_position, dtype=float)
+    R_wb = quat_to_matrix(*drone_quaternion)
+    p_cam = R_bc.T @ (R_wb.T @ (p_world - p0))
+    if p_cam[2] <= 1e-9:
+        return None
+    u = fx * p_cam[0] / p_cam[2] + cx
+    v = fy * p_cam[1] / p_cam[2] + cy
+    return (float(u), float(v))
+
+
+def omni_pixel_to_ray(u, v, camera_info_k):
+    """
+    鱼眼像素 -> 相机系单位射线。等距投影简化 r = f * theta（r 归一化后 theta = r）。
+    全向鱼眼的内参/畸变模型若由桥接组提供标准 camera_info，则直接用；否则需自标定，
+    此处先按等距投影给骨架，方位角据此转出。
+    """
+    k = camera_info_k
+    fx, fy, cx, cy = k[0], k[4], k[2], k[5]
+    if fx <= 1e-9 or fy <= 1e-9:
+        return None
+    x = (u - cx) / fx
+    y = (v - cy) / fy
+    r = math.hypot(x, y)
+    theta = r  # 等距投影
+    phi = math.atan2(y, x) if r >= 1e-9 else 0.0
+    return np.array([math.sin(theta) * math.cos(phi),
+                     math.sin(theta) * math.sin(phi),
+                     math.cos(theta)])
+
+
+def ray_to_bearing(d_world):
+    """世界系射线 -> (azimuth, elevation)。az 从东起算，el 从水平面起算（弧度）。"""
+    d = np.asarray(d_world, dtype=float)
+    n = np.linalg.norm(d)
+    if n < 1e-12:
+        return 0.0, 0.0
+    d = d / n
+    az = math.atan2(d[1], d[0])
+    el = math.asin(max(-1.0, min(1.0, d[2])))
+    return az, el
