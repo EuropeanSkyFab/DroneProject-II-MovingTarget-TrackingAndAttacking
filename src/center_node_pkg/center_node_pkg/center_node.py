@@ -5,8 +5,7 @@ import math
 import json
 import random
 from rclpy.node import Node
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
-from geometry_msgs.msg import Vector3   # 云台
+from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry # 订阅己方无人机位置
 from std_msgs.msg import Empty # 心跳发布
 from std_msgs.msg import String
@@ -14,7 +13,8 @@ from sensor_msgs.msg import BatteryState
 from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
 
 from center_node_pkg.hover_target import resolve_hover_point
-from center_node_pkg.vision_target import validate_vision_sample
+from center_node_pkg.vision_target import select_vision_target
+from vision_pkg_interfaces.msg import TargetArray
 
 
 
@@ -29,7 +29,6 @@ class CenterNode(Node):
         # 内部发布
         self.heartbeat_pubs = {}    # 给每架无人机发送心跳 
         self.fmu_pubs = {}   # 给每架无人机发送轨迹指令
-        self.gimbal_pubs = {}   # 给每架无人机发送云台指令
         self.action_pubs = {}   # 给每架无人机发送动作标签（解除限幅）
         self.drone_modes = {}   # 记录每架飞机的状态
         for drone_id in self.swarm_config:
@@ -51,30 +50,15 @@ class CenterNode(Node):
             10
             )
             
-        # 2. 订阅视觉数据
-        self.vision_sub = self.create_subscription(
-            PoseStamped, 
-            '/vision/target_pose', 
-            self.vision_callback, 
-            10
-            )
+        # 2. 订阅视觉第二版目标数组（接口 A：/vision/targets，TargetArray）
+        #    只消费 source=HIGH 的敌方目标（固定翼/多旋翼）；OWN_UAV/UNKNOWN/OMNI 由 helper 过滤。
+        self.vision_targets_sub = self.create_subscription(
+            TargetArray,
+            '/vision/targets',
+            self.vision_targets_callback,
+            10,
+        )
 
-        # 2b. 新视觉消息：带协方差和测距模式。迁移期和旧话题并存。
-        self.vision_cov_enabled = True
-        self.vision_cov_max_var = 100.0   # 米²；大于它视为位置不可信
-        # 地面目标允许 z=0；但地面投影会算出 -8.88e-16（负零），严格 z<0 会误杀，
-        # 所以下限放到 -1mm（视觉的 z 分辨率远大于此，不影响真实过滤）。
-        self.vision_cov_min_z = -1e-3
-        self.vision_legacy_timeout = 0.5  # 新话题 0.5 s 没更新才回退旧话题
-        self.latest_vision_cov_time = 0.0
-        if self.vision_cov_enabled:
-            self.vision_cov_sub = self.create_subscription(
-                PoseWithCovarianceStamped,
-                '/vision/target_pose_cov',
-                self.vision_cov_callback,
-                10,
-            )
-        
         # 3. 订阅课题三的战术指令
         self.strategy_sub = self.create_subscription(
             String, 
@@ -102,15 +86,7 @@ class CenterNode(Node):
                 10
                 )
             
-        # 6. 发布给云台（已配置集群命名空间）
-        for drone_id in self.swarm_config:
-            gimbal_topic = f'/{drone_id}/fmu/in/gimbal_setpoint'
-            self.gimbal_pubs[drone_id] = self.create_publisher(
-                Vector3, 
-                gimbal_topic,
-                10
-                )
-            
+        # 6. 云台指令已由视觉节点直接发布（接口 I：GimbalSetpoint，2026-12-24 起）；中枢不再发布。
         # 7.发布动作标签给桥接（用于解除限幅）
         for drone_id in self.swarm_config:
             self.action_pubs[drone_id] = self.create_publisher(
@@ -160,6 +136,7 @@ class CenterNode(Node):
         # 基础变量
         self.last_vision_time = 0.0 # 计时变量
         self.latest_vision_target = None # 
+        self.last_vision_stamp = None    # 已处理的目标 stamp，用于同帧去重（全向数组会带上一次高精目标）
         self.last_battery_time = 0.0    # 记录电量
         
         # ===== 视觉跟飞的"进入确认"（切出仍用下方保鲜期） =====
@@ -323,28 +300,6 @@ class CenterNode(Node):
         self.fmu_pubs[drone_id].publish(out_msg)
 
 
-    # 计算云台角度以控制云台转动
-    def publish_gimbal_target(self, drone_id, target_msg, my_state):
-        if target_msg is None or drone_id not in self.gimbal_pubs:
-            return
-            
-        target_x = target_msg.pose.position.x
-        target_y = target_msg.pose.position.y
-        drone_x = my_state.pose.pose.position.x
-        drone_y = my_state.pose.pose.position.y
-        
-        delta_x = target_x - drone_x
-        delta_y = target_y - drone_y
-        target_yaw_rad = math.atan2(delta_x, delta_y) 
-        
-        gimbal_cmd = Vector3()
-        gimbal_cmd.x = -0.2
-        gimbal_cmd.y = target_yaw_rad
-        gimbal_cmd.z = 0.0
-        
-        self.gimbal_pubs[drone_id].publish(gimbal_cmd)
-            
-            
     # 返回当前的无人机状态
     def drone_state_callback(self, msg, drone_id):
         self.drone_states[drone_id] = copy.deepcopy(msg)
@@ -352,7 +307,7 @@ class CenterNode(Node):
         setattr(self, f'last_state_time_{drone_id}', time.time()) 
         
         
-    # 视觉帧统一入口：连续帧计数 + 切入判定（新旧话题共用同一套门限）
+    # 视觉帧统一入口：连续帧计数 + 切入判定（只由 /vision/targets 的高精确认目标触发）
     def _accept_vision_frame(self, stamped_target):
         now = time.time()
         # 断流（间隔超过 FLOW_GAP）则从头计数，断续到达的帧不算连续
@@ -707,91 +662,44 @@ class CenterNode(Node):
             self.get_logger().error(f"解析规划 JSON 失败: {e}")
         
         
-    # 机载视觉的回调函数（旧消息，迁移期回退用）
-    def vision_callback(self, msg):
-        # 新话题仍在更新时，旧话题不覆盖；新话题停了才回退旧路径。
-        if time.time() - self.latest_vision_cov_time <= self.vision_legacy_timeout:
+    # 视觉第二版回调：/vision/targets（vision_pkg_interfaces/TargetArray，多目标）
+    def vision_targets_callback(self, msg):
+        target = select_vision_target(
+            msg.targets,
+            min_z=self.TARGET_MIN_Z,
+            max_z=self.MAX_ALT,
+        )
+        if target is None:
             return
 
-        # 时间延迟过滤检测
+        stamp_key = (int(target.stamp.sec), int(target.stamp.nanosec))
+        if stamp_key == self.last_vision_stamp:
+            return  # 同一帧（全向数组也会带上一次高精目标），不重复计数
+
         current_time = self.get_clock().now()
-        msg_time = rclpy.time.Time.from_msg(msg.header.stamp)
-        delay = (current_time - msg_time).nanoseconds / 1e9
-        if delay > self.max_vision_delay:
-            self.get_logger().warn(f"[视觉] 数据延迟过高 ({delay:.3f}s)，已丢弃！", throttle_duration_sec=1.0)
-            return
-        
-        # 物理边界检查
-        x = msg.pose.position.x
-        y = msg.pose.position.y
-        z = msg.pose.position.z
-        
-        # 拦截 NaN 和 Inf
-        if math.isnan(x) or math.isnan(y) or math.isnan(z) or math.isinf(x) or math.isinf(y) or math.isinf(z):
-            self.get_logger().warn("拦截到非法数据 (NaN 或 Inf)！已丢弃。",throttle_duration_sec=1.0 )
-            return
-            
-        # 拦截超出物理边界的数据（引用在 __init__ 里定义的变量）
-        if abs(x) > self.MAX_XY_DIST or abs(y) > self.MAX_XY_DIST or z > self.MAX_ALT or z < self.TARGET_MIN_Z:
-            self.get_logger().warn(f"目标超出安全围栏！x={x}, y={y}, z={z}。已丢弃。",throttle_duration_sec=1.0 )
-            return
-
-        
-        # 连续帧计数与切入判定统一由 _accept_vision_frame 处理，
-        # 新旧视觉话题共用同一套门限（否则新话题成为主路径后门限会失效）。
-        self._accept_vision_frame(copy.deepcopy(msg))
-
- 
-    # 新视觉消息：带 6x6 协方差和测距模式
-    def vision_cov_callback(self, msg):
-        current_time = self.get_clock().now()
-        msg_time = rclpy.time.Time.from_msg(msg.header.stamp)
+        msg_time = rclpy.time.Time.from_msg(target.stamp)
         delay = (current_time - msg_time).nanoseconds / 1e9
         if delay > self.max_vision_delay:
             self.get_logger().warn(
-                f"[视觉cov] 数据延迟过高 ({delay:.3f}s)，已丢弃！",
+                f"[视觉] 数据延迟过高 ({delay:.3f}s)，已丢弃！",
                 throttle_duration_sec=1.0,
             )
             return
 
-        pose = msg.pose.pose
-        position = (
-            float(pose.position.x),
-            float(pose.position.y),
-            float(pose.position.z),
-        )
-        mode = float(pose.orientation.w)
-        ok, reason = validate_vision_sample(
-            position,
-            msg.pose.covariance,
-            mode,
-            self.vision_cov_max_var,
-            self.vision_cov_min_z,
-            self.MAX_ALT,
-        )
-        if not ok:
-            self.get_logger().warn(
-                f"[视觉cov] 丢弃：{reason}，pos={position}，mode={mode}",
-                throttle_duration_sec=1.0,
-            )
-            return
+        target_pose = PoseStamped()
+        target_pose.header.stamp = target.stamp
+        target_pose.header.frame_id = 'world'
+        target_pose.pose.position.x = float(target.position.x)
+        target_pose.pose.position.y = float(target.position.y)
+        target_pose.pose.position.z = float(target.position.z)
+        target_pose.pose.orientation.w = 1.0
 
-        target = PoseStamped()
-        target.header = copy.deepcopy(msg.header)
-        target.pose.position.x = position[0]
-        target.pose.position.y = position[1]
-        target.pose.position.z = position[2]
-        # 下游沿用旧 PoseStamped；姿态无意义，给单位 w。
-        target.pose.orientation.w = 1.0
-
-        # 走统一入口：连续帧门限对新话题同样生效
-        self._accept_vision_frame(target)
-        self.latest_vision_cov_time = time.time()
+        self.last_vision_stamp = stamp_key
+        self._accept_vision_frame(target_pose)
         self.get_logger().debug(
-            f"[视觉cov] 接收 mode={mode:.1f} pos=({position[0]:.1f},{position[1]:.1f},{position[2]:.1f})",
+            f"[视觉] HIGH 目标 class={target.class_id} id={target.id} conf={target.confidence:.2f}",
             throttle_duration_sec=2.0,
         )
-
 
     #  中控（课题三）回调函数 
     def strategy_callback(self, msg):
@@ -1120,7 +1028,7 @@ class CenterNode(Node):
                 # 跟踪源判定：
                 #   有视觉 → 用视觉点跟飞，并做切向环绕保持安全距离
                 #   无视觉 → 用规划点重捕获，直飞，不做环绕（绕圈会拖慢重新捕获）
-                # 视觉可信度与切入切出由 vision_callback / _expire_stale_vision 维护，
+                # 视觉可信度与切入切出由 vision_targets_callback / _expire_stale_vision 维护，
                 # 这里只读结果。
                 using_vision = self.vision_tracking
                 if using_vision:
@@ -1184,10 +1092,6 @@ class CenterNode(Node):
                     # 发送最终偏移后的目标点
                     self.send_single_target(drone_id, target)
                     
-                    # 云台锁定原始目标
-                    if using_vision:
-                        # 注意这里云台锁定的是视觉的原始坐标，不是被推开的环绕坐标
-                        self.publish_gimbal_target(drone_id, self.latest_vision_target, my_state)
 
             # 拦截/攻击
             elif mode in ["INTERCEPT", "ATTACK"]:
