@@ -164,7 +164,7 @@ class CenterNode(Node):
         self.VISION_EXPIRE = 2.0             # 视觉保鲜期：超过该时长判定为丢失（安全门限）
         
         #  物理安全边界配置（按需修改）
-        self.MAX_XY_DIST = 1000.0   # 水平最大允许坐标（米），超过则丢弃
+        self.MAX_XY_DIST = 1000.0   # 水平最大允许坐标（米），超过则丢弃；世界 2 km（±1000 m），1 km 战术区 ±500 m
         self.MAX_ALT = 50.0        # 最大相对高度（米），比如上限 100 米
         self.MIN_ALT = 3.0     # 最低相对高度（米，因为向下为负，比如限制最低到 -50 米）
         # 目标高度下限（与飞行器最低高度无关）：地面/低空目标允许；
@@ -190,6 +190,10 @@ class CenterNode(Node):
         # 多机同时巡逻时按"当前巡逻机数"动态划分子区（见 _patrol_subarea）。
         self.PATROL_CENTER = (0.0, 0.0)
         self.PATROL_SIZE = 100.0
+        # 战术区（ATTACK/INTERCEPT 的水平围栏）与巡逻区解耦：
+        # 世界按 2 km × 2 km（±1000 m）布局，1 km 战术区（±500 m）+ 四周 500 m 缓冲。
+        self.FENCE_CENTER = (0.0, 0.0)
+        self.FENCE_SIZE = 1000.0
         self.PATROL_ALT = 20.0
         self.PATROL_WP_TOL = 2.0
         self.PATROL_DWELL = 2.0
@@ -198,9 +202,9 @@ class CenterNode(Node):
         # 落在同一条边界上（实测出现过 2.9 m 间距，落在 6 m 危险圈内）。
         # 对每条含邻居的边界让出该距离，相邻子区之间因此留出 2×8 = 16 m。
         self.PATROL_BAND_MARGIN = 8.0
-        # ATTACK / INTERCEPT 的水平围栏：沿用演习区（PATROL_SIZE × PATROL_SIZE，
-        # 中心 PATROL_CENTER）。目标点越出围栏时夹回「围栏内 1 m」，让飞机回到围栏内，
-        # 目标重新进围栏后再继续攻击，避免一路追出去触发 PX4 geofence。
+        # ATTACK / INTERCEPT 的水平围栏：1 km 战术区（FENCE_SIZE × FENCE_SIZE，
+        # 中心 FENCE_CENTER），与 100 m 巡逻区解耦。目标点越出围栏时夹回「围栏内 1 m」，
+        # 让飞机回到围栏内；目标重新进围栏后再继续攻击，避免一路追出去触发 PX4 geofence。
         self.FENCE_BACKOFF = 1.0
         self._patrol_wp = {}          # {drone_id: (x, y, z)}
         self._patrol_reach_t = {}     # {drone_id: 到达航点时刻}
@@ -293,10 +297,10 @@ class CenterNode(Node):
         # ================================================================
 
         # 3. ATTACK / INTERCEPT 的水平围栏：越过就夹回围栏内
-        #    （演习区：中心 PATROL_CENTER，边长 PATROL_SIZE；夹回边界内 FENCE_BACKOFF 米）
+        #    （1 km 战术区：中心 FENCE_CENTER，边长 FENCE_SIZE；夹回边界内 FENCE_BACKOFF 米）
         if current_mode in ("ATTACK", "INTERCEPT"):
-            cx, cy = self.PATROL_CENTER
-            half = self.PATROL_SIZE / 2.0 - self.FENCE_BACKOFF
+            cx, cy = self.FENCE_CENTER
+            half = self.FENCE_SIZE / 2.0 - self.FENCE_BACKOFF
             px = out_msg.pose.position.x
             py = out_msg.pose.position.y
             nx = min(max(px, cx - half), cx + half)
