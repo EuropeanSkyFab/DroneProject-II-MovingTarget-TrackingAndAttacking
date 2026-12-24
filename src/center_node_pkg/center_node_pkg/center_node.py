@@ -24,6 +24,9 @@ class CenterNode(Node):
         
         # 存放多机集群的列表
         self.swarm_config = ["drone_1","drone_2","drone_3"]  # 可根据实际情况修改无人机 ID 列表
+        # 方案 A（上行链路）：桥接 fc_status 里读 heartbeat_age_ms；字段未提供时只用下行 /state
+        self.fc_heartbeat_age_ms = {drone_id: None for drone_id in self.swarm_config}
+        self.last_fc_status_time = {drone_id: 0.0 for drone_id in self.swarm_config}
         
         # --------------------------- 发布器 --------------------------------
         # 内部发布
@@ -77,6 +80,15 @@ class CenterNode(Node):
                 10
                 )
             
+        # 4b. 订阅桥接的 fc_status（读取 heartbeat_age_ms；方案A字段未提供时退化为仅下行）
+        for drone_id in self.swarm_config:
+            self.create_subscription(
+                DiagnosticStatus,
+                f'/{drone_id}/fmu/out/fc_status',
+                lambda msg, d_id=drone_id: self.fc_status_callback(msg, d_id),
+                10,
+            )
+
         # 5. 发布给飞控（升级为集群命名空间）
         for drone_id in self.swarm_config:
             topic_name = f'/{drone_id}/fmu/in/trajectory_setpoint'
@@ -307,6 +319,25 @@ class CenterNode(Node):
         setattr(self, f'last_state_time_{drone_id}', time.time()) 
         
         
+    # 方案A：桥接 fc_status 里取上行心跳年龄（heartbeat_age_ms）
+    def fc_status_callback(self, msg, drone_id):
+        self.last_fc_status_time[drone_id] = time.time()
+        values = {kv.key: kv.value for kv in msg.values}
+        raw_age = values.get('heartbeat_age_ms')
+        if raw_age is None:
+            self.fc_heartbeat_age_ms[drone_id] = None
+            return
+        try:
+            age_ms = float(raw_age)
+        except (TypeError, ValueError):
+            self.fc_heartbeat_age_ms[drone_id] = None
+            return
+        if not math.isfinite(age_ms) or age_ms < 0.0:
+            self.fc_heartbeat_age_ms[drone_id] = None
+            return
+        self.fc_heartbeat_age_ms[drone_id] = age_ms
+
+
     # 视觉帧统一入口：连续帧计数 + 切入判定（只由 /vision/targets 的高精确认目标触发）
     def _accept_vision_frame(self, stamped_target):
         now = time.time()
@@ -1111,12 +1142,22 @@ class CenterNode(Node):
         # 位姿由飞控桥接直接发布 /{drone_id}/state，中枢不再转发（原转发会自我回环）。
         # 链路状态无条件发布：即使从未收到位姿，课题三也应看到 LOST，而不是冻结在旧值。
         # 契约要求（《课题二-课题三-接口规范》第四节）：values 必须含 delay_ms 与 rssi 两个键。
-        # 当前链路是 DDS，没有真实射频 RSSI 可读，故 rssi 按契约允许的「模拟值」给出，
-        # 与 level 的阈值同源，保证单调；将来接入真实 RadioStatus 时替换 rssi 的来源即可。
+        # 下行：/state 接收年龄；上行：桥接 fc_status 的 heartbeat_age_ms（方案 A）。
+        # rssi 仍按契约允许的模拟值给出（当前 DDS 无真实射频 RSSI）。
         for drone_id in self.swarm_config:
             status = DiagnosticStatus()
             status.hardware_id = drone_id
-            delay = time.time() - getattr(self, f'last_state_time_{drone_id}', 0.0)
+            now = time.time()
+            delay = now - getattr(self, f'last_state_time_{drone_id}', 0.0)
+            # 上行心跳年龄（桥接 heartbeat_age_ms）。字段未提供时退化为仅下行。
+            hb_age_ms = self.fc_heartbeat_age_ms.get(drone_id)
+            fc_time = self.last_fc_status_time.get(drone_id, 0.0)
+            if hb_age_ms is not None and fc_time > 0.0:
+                uplink_age = hb_age_ms / 1000.0
+                # fc_status 本身断供超过心跳超时，则按断供时间计
+                if now - fc_time > self.HEARTBEAT_TIMEOUT:
+                    uplink_age = max(uplink_age, now - fc_time)
+                delay = max(delay, uplink_age)
 
             # 阈值口径：GOOD->WEAK 在 0.2s，WEAK->LOST 在 HEARTBEAT_TIMEOUT（1.5s），
             # 与桥接断联 failsafe 同源。LOST 必须与真正的失控保护同时发生，
