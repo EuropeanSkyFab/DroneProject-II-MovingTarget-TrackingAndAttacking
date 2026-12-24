@@ -14,6 +14,8 @@
   <depend>sensor_msgs</depend>
   <depend>px4_msgs</depend>
 
+  <exec_depend>vision_pkg_interfaces</exec_depend>
+
   <test_depend>pytest</test_depend>
 
   <export>

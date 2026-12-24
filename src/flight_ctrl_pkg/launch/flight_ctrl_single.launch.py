@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""单机模式启动文件：启动 drone_1 的 uXRCE-DDS 高阶桥接 + 双路相机(导航+PX4云台)转发节点。"""
+"""单机模式启动文件：启动 drone_1 的 uXRCE-DDS 桥接与多路相机转发节点（支持 v2_tri_cam 与 v1_legacy）。"""
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
@@ -16,6 +16,23 @@ def generate_launch_description():
     use_vel_feedforward = LaunchConfiguration('use_vel_feedforward')
     use_acc_feedforward = LaunchConfiguration('use_acc_feedforward')
     control_hz = LaunchConfiguration('control_hz')
+    camera_profile = LaunchConfiguration('camera_profile')
+    qos_reliability = LaunchConfiguration('qos_reliability')
+    gz_model_prefix = LaunchConfiguration('gz_model_prefix')
+
+    v2_cam_cond = IfCondition(
+        PythonExpression(["'", enable_camera, "' == 'true' and '", camera_profile, "' != 'v1_legacy'"])
+    )
+    v1_cam_cond = IfCondition(
+        PythonExpression(["'", enable_camera, "' == 'true' and '", camera_profile, "' == 'v1_legacy'"])
+    )
+    gz_model_expr = [
+        PythonExpression([
+            "'", gz_model_prefix, "' if '", gz_model_prefix, "' != 'auto' else "
+            "('x500_down_cam' if '", camera_profile, "' == 'v1_legacy' else 'x500_v2_cam_test')"
+        ]),
+        '_0',
+    ]
 
     return LaunchDescription([
         DeclareLaunchArgument('enable_camera', default_value='true'),
@@ -25,6 +42,9 @@ def generate_launch_description():
         DeclareLaunchArgument('use_vel_feedforward', default_value='true'),
         DeclareLaunchArgument('use_acc_feedforward', default_value='true'),
         DeclareLaunchArgument('control_hz', default_value='50.0'),
+        DeclareLaunchArgument('camera_profile', default_value='v2_tri_cam'),
+        DeclareLaunchArgument('qos_reliability', default_value='best_effort'),
+        DeclareLaunchArgument('gz_model_prefix', default_value='auto'),
         Node(
             package='flight_ctrl_pkg',
             executable='px4_bridge_node',
@@ -44,20 +64,85 @@ def generate_launch_description():
                 'use_acc_feedforward': use_acc_feedforward,
             }],
         ),
+        # ---- 第二版视觉三路相机（omni_0 / omni_1 / camera_high）----
+        Node(
+            package='flight_ctrl_pkg',
+            executable='camera_relay_node',
+            name='omni_0_relay_drone_1',
+            output='screen',
+            condition=v2_cam_cond,
+            parameters=[{
+                'drone_id': 'drone_1',
+                'source_mode': 'gz_transport',
+                'gz_world': 'moving_target_arena',
+                'gz_model': gz_model_expr,
+                'gz_link': 'omni_0_link',
+                'gz_sensor': 'omni_0',
+                'out_namespace': 'omni_0',
+                'qos_reliability': qos_reliability,
+                'distortion_model': 'equidistant',
+                'override_equidistant_intrinsics': True,
+                'horizontal_fov_rad': 3.14159265,
+                'restamp_to_wall_clock': True,
+            }],
+        ),
+        Node(
+            package='flight_ctrl_pkg',
+            executable='camera_relay_node',
+            name='omni_1_relay_drone_1',
+            output='screen',
+            condition=v2_cam_cond,
+            parameters=[{
+                'drone_id': 'drone_1',
+                'source_mode': 'gz_transport',
+                'gz_world': 'moving_target_arena',
+                'gz_model': gz_model_expr,
+                'gz_link': 'omni_1_link',
+                'gz_sensor': 'omni_1',
+                'out_namespace': 'omni_1',
+                'qos_reliability': qos_reliability,
+                'distortion_model': 'equidistant',
+                'override_equidistant_intrinsics': True,
+                'horizontal_fov_rad': 3.14159265,
+                'restamp_to_wall_clock': True,
+            }],
+        ),
+        Node(
+            package='flight_ctrl_pkg',
+            executable='camera_relay_node',
+            name='high_cam_relay_drone_1',
+            output='screen',
+            condition=v2_cam_cond,
+            parameters=[{
+                'drone_id': 'drone_1',
+                'source_mode': 'gz_transport',
+                'gz_world': 'moving_target_arena',
+                'gz_model': gz_model_expr,
+                'gz_link': 'gimbal_pitch_link',
+                'gz_sensor': 'camera_high',
+                'out_namespace': 'camera_high',
+                'qos_reliability': qos_reliability,
+                'distortion_model': 'plumb_bob',
+                'override_equidistant_intrinsics': False,
+                'restamp_to_wall_clock': True,
+            }],
+        ),
+        # ---- 第一版兼容两路相机（camera_profile:=v1_legacy）----
         Node(
             package='flight_ctrl_pkg',
             executable='camera_relay_node',
             name='camera_relay_drone_1',
             output='screen',
-            condition=IfCondition(enable_camera),
+            condition=v1_cam_cond,
             parameters=[{
                 'drone_id': 'drone_1',
                 'source_mode': 'gz_transport',
                 'gz_world': 'moving_target_arena',
-                'gz_model': 'x500_down_cam_0',
+                'gz_model': gz_model_expr,
                 'gz_link': 'down_cam_link',
                 'gz_sensor': 'down_cam',
                 'out_namespace': 'camera',
+                'qos_reliability': qos_reliability,
                 'restamp_to_wall_clock': True,
             }],
         ),
@@ -66,15 +151,16 @@ def generate_launch_description():
             executable='camera_relay_node',
             name='gimbal_relay_drone_1',
             output='screen',
-            condition=IfCondition(enable_camera),
+            condition=v1_cam_cond,
             parameters=[{
                 'drone_id': 'drone_1',
                 'source_mode': 'gz_transport',
                 'gz_world': 'moving_target_arena',
-                'gz_model': 'x500_down_cam_0',
+                'gz_model': gz_model_expr,
                 'gz_link': 'gimbal_pitch_link',
                 'gz_sensor': 'gimbal_cam',
                 'out_namespace': 'gimbal_cam',
+                'qos_reliability': qos_reliability,
                 'restamp_to_wall_clock': True,
             }],
         ),

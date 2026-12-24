@@ -11,6 +11,7 @@ set -euo pipefail
 NUM_DRONES="${1:-1}"
 HEADLESS_MODE="${2:-1}"
 WITH_CAMERA="${3:-1}"
+VEHICLE_PROFILE="${4:-${VEHICLE_PROFILE:-}}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -94,11 +95,18 @@ for _w in $(seq 1 30); do
 done
 
 # 3. 通过 GZ_SIM_RESOURCE_PATH 在 Gazebo 中生成机型，并启动 PX4 SITL 挂载实例（兼容 v1.15/v1.17/main 且不修改 PX4 源码树）
-SIM_MODEL="gz_x500"
-MODEL_RES_NAME="x500"
-if [ "$WITH_CAMERA" = "1" ]; then
+if [ -n "$VEHICLE_PROFILE" ]; then
+    MODEL_RES_NAME="$VEHICLE_PROFILE"
+    SIM_MODEL="gz_${VEHICLE_PROFILE}"
+elif [ "$WITH_CAMERA" = "1" ]; then
+    SIM_MODEL="gz_x500_v2_cam_test"
+    MODEL_RES_NAME="x500_v2_cam_test"
+elif [ "$WITH_CAMERA" = "legacy" ]; then
     SIM_MODEL="gz_x500_down_cam"
     MODEL_RES_NAME="x500_down_cam"
+else
+    SIM_MODEL="gz_x500"
+    MODEL_RES_NAME="x500"
 fi
 
 if [ -n "${POSE_STEP:-}" ]; then
