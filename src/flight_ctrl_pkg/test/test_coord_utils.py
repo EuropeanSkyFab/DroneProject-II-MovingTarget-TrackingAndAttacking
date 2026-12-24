@@ -10,6 +10,7 @@ from flight_ctrl_pkg.coord_utils import (
     compute_shadow_ff_accel,
     regulate_regular_horizontal,
     compute_yawspeed_ned,
+    enu_los_to_ned_pitch_yaw,
     enu_to_ned_pos,
     ned_to_enu_pos,
     ned_to_enu_vel,
@@ -335,3 +336,36 @@ def test_regulate_regular_horizontal_sanitizes_nonfinite_inputs():
         max_acc_hor=5.0,
     )
     assert all(math.isfinite(v) for v in (*sh, *vc, *ac, *rv))
+
+
+def test_enu_los_to_ned_pitch_yaw_quadrants_and_singularity():
+    import pytest
+
+    # East (az=0), North (az=pi/2), West (az=pi), South (az=3*pi/2)
+    p_e, y_e = enu_los_to_ned_pitch_yaw(0.0, 0.0)
+    assert math.isclose(p_e, 0.0, abs_tol=1e-7)
+    assert math.isclose(y_e, 90.0, abs_tol=1e-7)
+
+    p_n, y_n = enu_los_to_ned_pitch_yaw(math.pi / 2.0, math.radians(-12.5))
+    assert math.isclose(p_n, -12.5, abs_tol=1e-6)
+    assert math.isclose(y_n, 0.0, abs_tol=1e-7)
+
+    p_w, y_w = enu_los_to_ned_pitch_yaw(math.pi, math.radians(10.0))
+    assert math.isclose(p_w, 10.0, abs_tol=1e-6)
+    assert math.isclose(y_w, -90.0, abs_tol=1e-6)
+
+    p_s, y_s = enu_los_to_ned_pitch_yaw(1.5 * math.pi, math.radians(-65.0), min_pitch_deg=-52.0)
+    assert math.isclose(p_s, -52.0, abs_tol=1e-6)
+    assert math.isclose(abs(y_s), 180.0, abs_tol=1e-6)
+
+    # Zenith and nadir singularity freeze previous NED yaw
+    p_zen, y_zen = enu_los_to_ned_pitch_yaw(2.1, math.pi / 2.0 - 1e-4, prev_yaw_ned_rad=0.6, max_pitch_deg=90.0)
+    assert math.isclose(math.radians(y_zen), 0.6, abs_tol=1e-6)
+    assert p_zen > 89.9
+
+    p_nad, y_nad = enu_los_to_ned_pitch_yaw(0.4, -math.pi / 2.0 + 1e-4, prev_yaw_ned_rad=-1.1, min_pitch_deg=-90.0)
+    assert math.isclose(math.radians(y_nad), -1.1, abs_tol=1e-6)
+    assert p_nad < -89.9
+
+    with pytest.raises(ValueError):
+        enu_los_to_ned_pitch_yaw(float('nan'), 0.0)
