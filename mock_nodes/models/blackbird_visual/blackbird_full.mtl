@@ -1,0 +1,25 @@
+# Blackbird materials (generated 2026-12-25T04:31:41.711839+00:00)
+newmtl blackbird_carbon
+Ka 0.0120 0.0120 0.0150
+Kd 0.0350 0.0360 0.0420
+Ks 0.1600 0.1600 0.1800
+Ns 28.0
+d 1.0
+illum 2
+
+newmtl blackbird_prop
+Ka 0.0080 0.0080 0.0100
+Kd 0.0180 0.0180 0.0220
+Ks 0.0800 0.0800 0.0900
+Ns 18.0
+d 1.0
+illum 2
+
+newmtl blackbird_metal
+Ka 0.1000 0.1000 0.1100
+Kd 0.3200 0.3300 0.3600
+Ks 0.7000 0.7000 0.7200
+Ns 90.0
+d 1.0
+illum 2
+
