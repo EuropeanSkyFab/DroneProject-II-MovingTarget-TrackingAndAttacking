@@ -14,6 +14,13 @@ from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
 
 from center_node_pkg.hover_target import resolve_hover_point
 from center_node_pkg.vision_target import select_vision_target
+from center_node_pkg.attack_failed import (
+    ATTACK_FAILED_RANGE_HALF_M,
+    ATTACK_FAILED_SPEED_MPS,
+    is_out_of_attack_range,
+    tactical_inside_target,
+    attack_failed_ready,
+)
 from vision_pkg_interfaces.msg import TargetArray
 
 
@@ -206,6 +213,18 @@ class CenterNode(Node):
         # 中心 FENCE_CENTER），与 100 m 巡逻区解耦。目标点越出围栏时夹回「围栏内 1 m」，
         # 让飞机回到围栏内；目标重新进围栏后再继续攻击，避免一路追出去触发 PX4 geofence。
         self.FENCE_BACKOFF = 1.0
+        # ===== ATTACK_FAILED（2026-12-25 决定）=====
+        # ATTACK 状态下完全取消水平围栏（send_single_target 不再夹回目标）。
+        # 进入条件：ATTACK 中脱靶（由 /strategy/cmd action=ATTACK_FAILED 触发），
+        #           或位置超出 3 km × 3 km（原点居中 ±1500 m）。
+        # 行为：自动返回战术区（±499 m，内缩 FENCE_BACKOFF），同时减速到 30 m/s；
+        #       两个条件同时满足 → HOVER（锚定当前位置）。
+        self.ATTACK_FAILED_RANGE_HALF = ATTACK_FAILED_RANGE_HALF_M
+        self.ATTACK_FAILED_SPEED = ATTACK_FAILED_SPEED_MPS
+        self.ATTACK_FAILED_TACTICAL_HALF = self.FENCE_SIZE / 2.0 - self.FENCE_BACKOFF
+        # 桥接当前 VALID_ACTIONS 没有 ATTACK_FAILED；先发 RETURN 让桥接切常规 30 m/s 档，
+        # 否则桥接会忽略未知动作并保持 ATTACK（200 m/s 档）。桥接支持后可改此常量。
+        self.ATTACK_FAILED_BRIDGE_ACTION = "RETURN"
         self._patrol_wp = {}          # {drone_id: (x, y, z)}
         self._patrol_reach_t = {}     # {drone_id: 到达航点时刻}
         self._patrol_log_t = {}       # {drone_id: 上次状态行时刻}
@@ -218,6 +237,9 @@ class CenterNode(Node):
         self._hover_anchor = {}       # {drone_id: (x, y, z)}
         # 悬停避碰的"有界偏移"（相对锚点，只水平面），避免每帧叠推力把飞机推走
         self._hover_offset = {}       # {drone_id: (dx, dy)}
+        # ATTACK_FAILED 进入时刻：只在进入之后收到的新 /state 上判定 HOVER，
+        # 避免用进入前的旧状态（例如旧的区内/低速）立刻误切 HOVER。
+        self._attack_failed_entry_t = {}
         self.HOVER_OFFSET_MAX = 10.0  # 相对锚点的最大偏移（米）
 
         # ===== 起飞完成判定（自动转 HOVER）=====
@@ -268,6 +290,48 @@ class CenterNode(Node):
         
 
     # -----------------------------------辅助函数------------------------------------
+    def _publish_action(self, drone_id, action):
+        """向桥接发布动作标签（限幅档位）。"""
+        pub = self.action_pubs.get(drone_id)
+        if pub is None:
+            return
+        act_msg = String()
+        act_msg.data = action
+        pub.publish(act_msg)
+
+    def _enter_attack_failed(self, drone_id, reason):
+        """ATTACK -> ATTACK_FAILED（只允许从 ATTACK 进入）。"""
+        if self.drone_modes.get(drone_id) != "ATTACK":
+            return False
+        self.drone_modes[drone_id] = "ATTACK_FAILED"
+        self._attack_failed_entry_t[drone_id] = time.time()
+        self._hover_anchor.pop(drone_id, None)
+        self._hover_offset.pop(drone_id, None)
+        self._takeoff_done_t.pop(drone_id, None)
+        # 桥接不识别 ATTACK_FAILED；发 RETURN 使其切回常规 30 m/s 档并开始减速。
+        self._publish_action(drone_id, self.ATTACK_FAILED_BRIDGE_ACTION)
+        self.get_logger().warn(
+            f"{drone_id} ATTACK -> ATTACK_FAILED：{reason}；"
+            f"桥接动作标签发 {self.ATTACK_FAILED_BRIDGE_ACTION}（常规 30 m/s 档）",
+            throttle_duration_sec=1.0)
+        return True
+
+    def _attack_failed_target(self, drone_id, my_state):
+        """ATTACK_FAILED 返回目标：战术区内原地；区外取最近内点（内缩 FENCE_BACKOFF）。"""
+        pos = my_state.pose.pose.position
+        tx, ty, tz = tactical_inside_target(
+            pos.x, pos.y, pos.z,
+            center=self.FENCE_CENTER,
+            half_m=self.ATTACK_FAILED_TACTICAL_HALF)
+        target = PoseStamped()
+        target.header.stamp = self.get_clock().now().to_msg()
+        target.header.frame_id = "world"
+        target.pose.position.x = tx
+        target.pose.position.y = ty
+        target.pose.position.z = tz
+        target.pose.orientation.w = 1.0
+        return target
+
     # 根据当前中控指定的无人机，发送单机目标点
     def send_single_target(self, drone_id, target_msg):
         if target_msg is None or drone_id not in self.fmu_pubs:
@@ -296,9 +360,10 @@ class CenterNode(Node):
                 self.get_logger().warn(f"[{drone_id}] 目标高度过低，强制拉高至 {self.MIN_ALT + 0.1:.1f}m", throttle_duration_sec=2.0)
         # ================================================================
 
-        # 3. ATTACK / INTERCEPT 的水平围栏：越过就夹回围栏内
+        # 3. INTERCEPT 的水平围栏：越过就夹回围栏内
         #    （1 km 战术区：中心 FENCE_CENTER，边长 FENCE_SIZE；夹回边界内 FENCE_BACKOFF 米）
-        if current_mode in ("ATTACK", "INTERCEPT"):
+        #    ★ 2026-12-25：ATTACK 状态完全取消围栏，不再夹回；超 3km×3km 由 ATTACK_FAILED 接管。
+        if current_mode == "INTERCEPT":
             cx, cy = self.FENCE_CENTER
             half = self.FENCE_SIZE / 2.0 - self.FENCE_BACKOFF
             px = out_msg.pose.position.x
@@ -675,8 +740,13 @@ class CenterNode(Node):
             if math.isnan(x) or math.isnan(y) or math.isnan(z) or math.isinf(x) or math.isinf(y) or math.isinf(z):
                 self.get_logger().warn("规划数据非法 (NaN 或 Inf)！已丢弃。", throttle_duration_sec=1.0)
                 return
-            if abs(x) > self.MAX_XY_DIST or abs(y) > self.MAX_XY_DIST or z > self.MAX_ALT or z < self.TARGET_MIN_Z:
-                self.get_logger().warn(f"规划目标超出安全围栏！已丢弃。", throttle_duration_sec=1.0)
+            _plan_mode = self.drone_modes.get(drone_id, "GROUND")
+            _xy_bad = (_plan_mode != "ATTACK"
+                       and (abs(x) > self.MAX_XY_DIST or abs(y) > self.MAX_XY_DIST))
+            if _xy_bad or z > self.MAX_ALT or z < self.TARGET_MIN_Z:
+                self.get_logger().warn(
+                    f"规划目标超出安全围栏（mode={_plan_mode}）！已丢弃。",
+                    throttle_duration_sec=1.0)
                 return
 
             # 重新打包成 PoseStamped 存起来
@@ -748,7 +818,7 @@ class CenterNode(Node):
             #   而 timer_callback 里没有对应分支，该机会静默停发指令并悬停。
             # RESUME_PATROL 已于 2026-12-04 废弃，改用 PATROL（区域内随机巡逻）
             VALID_ACTIONS = {"TAKEOFF", "HOVER", "RETURN", "TRACK",
-                             "INTERCEPT", "ATTACK", "PATROL"}
+                             "INTERCEPT", "ATTACK", "PATROL", "ATTACK_FAILED"}
             if action == "RESUME_PATROL":
                 self.get_logger().warn(
                     f"拒绝执行：{new_drone_id} 的 RESUME_PATROL 已废弃，"
@@ -778,6 +848,13 @@ class CenterNode(Node):
                     self.get_logger().warn(f"拒绝执行 TAKEOFF：{new_drone_id} 已在空中，请勿重复起飞！")
                     return
             
+            # 3.5 ATTACK_FAILED 只允许从 ATTACK 进入（脱靶事件由 /strategy/cmd 发来）
+            if action == "ATTACK_FAILED" and current_drone_mode != "ATTACK":
+                self.get_logger().warn(
+                    f"拒绝执行 ATTACK_FAILED：{new_drone_id} 当前为 {current_drone_mode}，"
+                    f"只有 ATTACK 中才能进入 ATTACK_FAILED。")
+                return
+
             # 4. 通过安检，更新该无人机的专属状态
             self.drone_modes[new_drone_id] = action
             # 进出 PATROL 都清空航点状态，避免沿用上一次巡逻的旧点
@@ -787,17 +864,27 @@ class CenterNode(Node):
             self._hover_anchor.pop(new_drone_id, None)
             self._hover_offset.pop(new_drone_id, None)
             self._takeoff_done_t.pop(new_drone_id, None)
+            if action == "ATTACK_FAILED":
+                # 外部脱靶事件：同样记录进入时刻，等待进入后的新状态再判 HOVER。
+                self._attack_failed_entry_t[new_drone_id] = time.time()
+            else:
+                self._attack_failed_entry_t.pop(new_drone_id, None)
             
             # （可选）如果你代码里还有遗留的全局 active_drone_id，为了方便兼容单机逻辑，可以同步一下，但多机核心看 drone_modes
             # self.active_drone_id = new_drone_id 
             
             # 5. 给底层桥接发动作标签
+            #    ATTACK_FAILED 桥接不认识；发 RETURN（常规 30 m/s 档）让桥接开始减速。
+            bridge_action = (self.ATTACK_FAILED_BRIDGE_ACTION
+                             if action == "ATTACK_FAILED" else action)
             if new_drone_id in self.action_pubs:
                 act_msg = String()
-                act_msg.data = action
+                act_msg.data = bridge_action
                 self.action_pubs[new_drone_id].publish(act_msg)
                 
-            self.get_logger().warn(f"收到指令：{new_drone_id} 执行 {action}！")
+            self.get_logger().warn(
+                f"收到指令：{new_drone_id} 执行 {action}！"
+                + (f"（桥接标签 {bridge_action}）" if action == "ATTACK_FAILED" else ""))
 
         except Exception as e:
             self.get_logger().error(f"解析中控指令失败: {e}")
@@ -841,6 +928,15 @@ class CenterNode(Node):
             
             # 2. 获取该飞机的实时状态（可能还没收到，是 None）
             my_state = self.drone_states.get(drone_id)
+
+            # ★ 2026-12-25：ATTACK 中超出 3km×3km（±1500 m）→ 自动 ATTACK_FAILED
+            if mode == "ATTACK" and my_state is not None:
+                _pos = my_state.pose.pose.position
+                if is_out_of_attack_range(_pos.x, _pos.y, self.ATTACK_FAILED_RANGE_HALF):
+                    self._enter_attack_failed(
+                        drone_id,
+                        f"位置 ({_pos.x:.1f}, {_pos.y:.1f}) 超出 3km×3km（±{self.ATTACK_FAILED_RANGE_HALF:.0f} m）")
+                    mode = "ATTACK_FAILED"
 
             # 地面待命
             if mode == "GROUND":
@@ -1127,6 +1223,36 @@ class CenterNode(Node):
                     # 发送最终偏移后的目标点
                     self.send_single_target(drone_id, target)
                     
+
+            # ATTACK_FAILED（2026-12-25）：返回战术区 + 减速到 30 m/s；两者同时满足 → HOVER
+            elif mode == "ATTACK_FAILED":
+                if my_state is not None:
+                    _pos = my_state.pose.pose.position
+                    _tw = my_state.twist.twist.linear
+                    _speed = math.sqrt(
+                        float(_tw.x) ** 2 + float(_tw.y) ** 2 + float(_tw.z) ** 2)
+                    # 只用进入 ATTACK_FAILED 之后收到的新状态判定，避免旧状态误切 HOVER。
+                    _entered_at = self._attack_failed_entry_t.get(drone_id, 0.0)
+                    _state_t = getattr(self, f'last_state_time_{drone_id}', 0.0)
+                    _fresh_after_entry = _state_t > _entered_at
+                    if _fresh_after_entry and attack_failed_ready(
+                            _pos.x, _pos.y, _speed,
+                            center=self.FENCE_CENTER,
+                            half_m=self.ATTACK_FAILED_TACTICAL_HALF,
+                            speed_limit_mps=self.ATTACK_FAILED_SPEED):
+                        # 两个条件同时满足：切 HOVER，锚定当前位置
+                        self._hover_anchor[drone_id] = (_pos.x, _pos.y, _pos.z)
+                        self._hover_offset[drone_id] = (0.0, 0.0)
+                        self.drone_modes[drone_id] = "HOVER"
+                        self._publish_action(drone_id, "HOVER")
+                        self.get_logger().warn(
+                            f"{drone_id} ATTACK_FAILED -> HOVER：已回战术区且速度 "
+                            f"{_speed:.1f} m/s ≤ {self.ATTACK_FAILED_SPEED:.0f} m/s",
+                            throttle_duration_sec=1.0)
+                    else:
+                        target = self._attack_failed_target(drone_id, my_state)
+                        self.apply_collision_avoidance(drone_id, my_state, target, mode)
+                        self.send_single_target(drone_id, target)
 
             # 拦截/攻击
             elif mode in ["INTERCEPT", "ATTACK"]:
