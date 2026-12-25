@@ -8,9 +8,9 @@ from PIL import Image, ImageDraw, ImageFont
 D = r'E:\DeepSeekWorkspace\模型文件\blackbird_2026-12-25'
 BG = (236, 240, 245)
 COLORS = {
-    'blackbird_carbon': np.array([0.09, 0.095, 0.11]),
+    'blackbird_carbon': np.array([0.10, 0.105, 0.12]),
     'blackbird_prop': np.array([0.045, 0.045, 0.055]),
-    'blackbird_metal': np.array([0.55, 0.57, 0.60]),
+    'blackbird_metal': np.array([0.28, 0.29, 0.32]),
 }
 
 
