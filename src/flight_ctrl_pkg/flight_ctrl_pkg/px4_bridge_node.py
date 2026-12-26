@@ -7,7 +7,7 @@ px4_bridge_node.py —— 课题二飞控调试与 PX4 uXRCE-DDS 高阶桥接主
     - /{drone_id}/fmu/in/trajectory_setpoint  (geometry_msgs/PoseStamped, 全局 ENU)
     - /{drone_id}/action                      (std_msgs/String, 动作标签限幅)
     - /{drone_id}/heartbeat                   (std_msgs/Empty, 中枢心跳看门狗)
-    - /{drone_id}/fmu/in/gimbal_setpoint      (geometry_msgs/Vector3, 云台协同)
+    - /{drone_id}/fmu/in/gimbal_setpoint      (vision_pkg_interfaces/GimbalSetpoint, ENU 视线)
   【订阅 PX4 uXRCE-DDS 状态】
     - {px4_ns}/fmu/out/vehicle_local_position (px4_msgs/VehicleLocalPosition)
     - {px4_ns}/fmu/out/vehicle_attitude       (px4_msgs/VehicleAttitude)
@@ -33,7 +33,7 @@ from typing import Optional
 
 from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
 import rclpy
-from geometry_msgs.msg import PoseStamped, Vector3
+from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
 from px4_msgs.msg import (
     BatteryStatus,
@@ -53,9 +53,14 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import BatteryState
 from std_msgs.msg import Empty, String
+try:
+    from vision_pkg_interfaces.msg import GimbalSetpoint
+except ImportError:  # pragma: no cover
+    GimbalSetpoint = None
 
 from flight_ctrl_pkg.coord_utils import (
     compute_gimbal_pitch_ned,
+    enu_los_to_ned_pitch_yaw,
     compute_shadow_ff_accel,
     compute_yawspeed_ned,
     enu_to_ned_pos,
@@ -105,6 +110,10 @@ class Px4BridgeNode(Node):
         self.declare_parameter('prestream_ticks', 25)
         self.declare_parameter('align_yaw', True)
         self.declare_parameter('enable_gimbal_cmd', True)
+        self.declare_parameter('require_gimbal_msg', False)
+        self.declare_parameter('gimbal_timeout_s', 1.0)
+        self.declare_parameter('gimbal_min_pitch_deg', -52.0)
+        self.declare_parameter('gimbal_max_pitch_deg', 15.0)
         self.declare_parameter('min_track_alt', 0.0)
         self.declare_parameter('target_ref_alt', 5.5)
         self.declare_parameter('use_vel_feedforward', True)
@@ -129,6 +138,10 @@ class Px4BridgeNode(Node):
         self.prestream_ticks: int = int(p('prestream_ticks').value)
         self.align_yaw: bool = bool(p('align_yaw').value)
         self.enable_gimbal_cmd: bool = bool(p('enable_gimbal_cmd').value)
+        self.require_gimbal_msg: bool = bool(p('require_gimbal_msg').value)
+        self.gimbal_timeout_s: float = max(float(p('gimbal_timeout_s').value), 0.1)
+        self.gimbal_min_pitch_deg: float = float(p('gimbal_min_pitch_deg').value)
+        self.gimbal_max_pitch_deg: float = max(self.gimbal_min_pitch_deg, float(p('gimbal_max_pitch_deg').value))
         self.min_track_alt: float = float(p('min_track_alt').value)
         self.target_ref_alt: float = float(p('target_ref_alt').value)
         self.use_vel_feedforward: bool = bool(p('use_vel_feedforward').value)
@@ -163,12 +176,21 @@ class Px4BridgeNode(Node):
             self._heartbeat_callback,
             10,
         )
-        self.create_subscription(
-            Vector3,
-            f'/{self.drone_id}/fmu/in/gimbal_setpoint',
-            self._gimbal_callback,
-            10,
-        )
+        self.gimbal_sub = None
+        if GimbalSetpoint is None:
+            warn_msg = f'[{self.drone_id}] 未找到 vision_pkg_interfaces/msg/GimbalSetpoint，已禁用云台设定点订阅'
+            if self.require_gimbal_msg:
+                self.get_logger().error(warn_msg)
+                raise ImportError(warn_msg)
+            if self.enable_gimbal_cmd:
+                self.get_logger().warn(warn_msg)
+        else:
+            self.gimbal_sub = self.create_subscription(
+                GimbalSetpoint,
+                f'/{self.drone_id}/fmu/in/gimbal_setpoint',
+                self._gimbal_callback,
+                10,
+            )
 
         # -------------------- 订阅 PX4 状态与诊断话题 --------------------
         self.create_subscription(
@@ -391,17 +413,29 @@ class Px4BridgeNode(Node):
     def _heartbeat_callback(self, _msg: Empty) -> None:
         self.last_heartbeat_time = time.time()
 
-    def _gimbal_callback(self, msg: Vector3) -> None:
-        gx = float(msg.x)
-        gy = float(msg.y)
-        if not (math.isfinite(gx) and math.isfinite(gy)):
+    def _gimbal_callback(self, msg) -> None:
+        az = float(msg.azimuth)
+        el = float(msg.elevation)
+        if not (math.isfinite(az) and math.isfinite(el)):
             self.get_logger().warn(
-                f'[{self.drone_id}] 收到非有限云台角度指令，已忽略',
+                f'[{self.drone_id}] 收到非有限云台视线指令，已忽略',
                 throttle_duration_sec=1.0,
             )
             return
-        self.gimbal_target_pitch_rad = gx
-        self.gimbal_target_yaw_ned = gy
+        prev_yaw = (
+            self.gimbal_target_yaw_ned
+            if self.gimbal_target_yaw_ned is not None
+            else self.desired_yaw_ned
+        )
+        pitch_deg, yaw_deg = enu_los_to_ned_pitch_yaw(
+            az,
+            el,
+            prev_yaw_ned_rad=prev_yaw,
+            min_pitch_deg=self.gimbal_min_pitch_deg,
+            max_pitch_deg=self.gimbal_max_pitch_deg,
+        )
+        self.gimbal_target_pitch_rad = math.radians(pitch_deg)
+        self.gimbal_target_yaw_ned = math.radians(yaw_deg)
         self.last_gimbal_recv_time = time.time()
 
     # -------------------- PX4 状态与诊断回调 --------------------
@@ -566,6 +600,11 @@ class Px4BridgeNode(Node):
 
         nav_state = getattr(self.vehicle_status, 'nav_state', -1)
         arm_state = getattr(self.vehicle_status, 'arming_state', -1)
+        heartbeat_age_ms = (
+            (now - self.last_heartbeat_time) * 1000.0
+            if self.last_heartbeat_time > 0.0
+            else -1.0
+        )
         st.values = [
             KeyValue(key='nav_state', value=str(nav_state)),
             KeyValue(key='arming_state', value=str(arm_state)),
@@ -573,6 +612,7 @@ class Px4BridgeNode(Node):
             KeyValue(key='geofence_breached', value=str(fs_breach)),
             KeyValue(key='gimbal_configured', value=str(self.gimbal_configured)),
             KeyValue(key='acc_ff', value=str(self.use_acc_feedforward)),
+            KeyValue(key='heartbeat_age_ms', value=f'{heartbeat_age_ms:.1f}'),
         ]
         self.fc_status_pub.publish(st)
 
@@ -663,12 +703,13 @@ class Px4BridgeNode(Node):
             drone_alt = -self.real_d
             gimbal_fresh = (
                 self.gimbal_target_yaw_ned is not None
-                and (now - self.last_gimbal_recv_time) < 1.0
+                and (now - self.last_gimbal_recv_time) < self.gimbal_timeout_s
             )
             if gimbal_fresh:
                 yaw_deg = math.degrees(self.gimbal_target_yaw_ned)
-                pitch_deg = compute_gimbal_pitch_ned(
-                    drone_alt, self.target_ref_alt, 5.2, min_pitch_deg=-52.0, max_pitch_deg=10.0
+                pitch_deg = max(
+                    self.gimbal_min_pitch_deg,
+                    min(self.gimbal_max_pitch_deg, math.degrees(self.gimbal_target_pitch_rad)),
                 )
             elif self.latest_target is not None and self.current_action in ('TRACK', 'INTERCEPT', 'ATTACK'):
                 tgt = self.latest_target.pose.position
@@ -678,7 +719,11 @@ class Px4BridgeNode(Node):
                 h_dist = math.hypot(dn, de)
                 yaw_deg = math.degrees(math.atan2(de, dn)) if h_dist > 0.5 else math.degrees(self.desired_yaw_ned)
                 pitch_deg = compute_gimbal_pitch_ned(
-                    drone_alt, tgt.z, h_dist, min_pitch_deg=-52.0, max_pitch_deg=10.0
+                    drone_alt,
+                    tgt.z,
+                    h_dist,
+                    min_pitch_deg=self.gimbal_min_pitch_deg,
+                    max_pitch_deg=self.gimbal_max_pitch_deg,
                 )
             else:
                 yaw_deg = math.degrees(self.desired_yaw_ned)
@@ -954,7 +999,7 @@ class Px4BridgeNode(Node):
                     de = tgt_e - self.real_e
                     gimbal_fresh = (
                         self.gimbal_target_yaw_ned is not None
-                        and (now - self.last_gimbal_recv_time) < 1.5
+                        and (now - self.last_gimbal_recv_time) < max(1.5, self.gimbal_timeout_s)
                     )
                     target_yaw = self.desired_yaw_ned
                     if self.current_action == 'TRACK' and gimbal_fresh:

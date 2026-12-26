@@ -442,3 +442,49 @@ def regulate_regular_horizontal(
         vc_e -= (px4_e / px4_spd) * excess
 
     return (sn, se), (vc_n, vc_e), (ac_n, ac_e), (new_reg_vn, new_reg_ve)
+
+
+def enu_los_to_ned_pitch_yaw(
+    azimuth_rad: float,
+    elevation_rad: float,
+    prev_yaw_ned_rad: float = 0.0,
+    min_pitch_deg: float = -52.0,
+    max_pitch_deg: float = 15.0,
+    singularity_eps_rad: float = 1e-3,
+) -> Tuple[float, float]:
+    """
+    将全局 ENU 视线方位角/仰角（GimbalSetpoint）转换为 PX4 MAVLink 云台目标俯仰/偏航角（度）。
+
+    输入约定:
+      - azimuth_rad: 东起算，逆时针为正 (rad)
+      - elevation_rad: 水平面起算，向上为正 (rad)
+      - prev_yaw_ned_rad: 上一有效周期 NED 偏航角 (rad)，用于天顶/天底奇异点冻结保持
+    输出:
+      - (pitch_deg, yaw_deg): PX4 云台世界锁定期望角（度，向上为正俯仰，正北为零、向东为正偏航）
+    """
+    az = float(azimuth_rad)
+    el_raw = float(elevation_rad)
+    if not (math.isfinite(az) and math.isfinite(el_raw)):
+        raise ValueError(f"Non-finite LOS angles: azimuth={azimuth_rad}, elevation={elevation_rad}")
+    if float(min_pitch_deg) > float(max_pitch_deg):
+        raise ValueError(f"Invalid pitch limits: min={min_pitch_deg} > max={max_pitch_deg}")
+
+    el = max(-math.pi / 2.0, min(math.pi / 2.0, el_raw))
+    cos_el = math.cos(el)
+    # u_enu = [cos(el)*cos(az), cos(el)*sin(az), sin(el)]
+    # C_{NED <- ENU} 置换后: u_ned = [E->N=u_enu_y, N->E=u_enu_x, -u_enu_z]
+    u_n = cos_el * math.sin(az)
+    u_e = cos_el * math.cos(az)
+    u_d = -math.sin(el)
+
+    h_norm = math.hypot(u_n, u_e)
+    if abs(el) > (math.pi / 2.0 - float(singularity_eps_rad)) or h_norm < 1e-6:
+        prev_finite = math.isfinite(float(prev_yaw_ned_rad))
+        yaw_ned = wrap_pi(float(prev_yaw_ned_rad) if prev_finite else 0.0)
+    else:
+        yaw_ned = math.atan2(u_e, u_n)
+
+    pitch_rad = math.asin(max(-1.0, min(1.0, -u_d)))
+    pitch_deg = max(float(min_pitch_deg), min(float(max_pitch_deg), math.degrees(pitch_rad)))
+    yaw_deg = math.degrees(yaw_ned)
+    return pitch_deg, yaw_deg

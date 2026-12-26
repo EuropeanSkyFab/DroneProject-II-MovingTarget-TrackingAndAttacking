@@ -7,7 +7,9 @@ import re
 import time
 from pathlib import Path
 
-from geometry_msgs.msg import PoseStamped, Vector3
+from diagnostic_msgs.msg import DiagnosticStatus
+from geometry_msgs.msg import PoseStamped
+from vision_pkg_interfaces.msg import GimbalSetpoint
 from launch import LaunchContext
 from px4_msgs.msg import VehicleCommand, VehicleLocalPosition, VehicleStatus
 import rclpy
@@ -439,13 +441,13 @@ def test_nonfinite_target_gimbal_and_velocity_are_guarded():
         node._target_callback(_make_target(float('nan'), 10.0, 20.0))
         assert math.isclose(node.latest_target.pose.position.y, 20.0, abs_tol=1e-6)
 
-        # NaN/Inf gimbal cmd must be rejected without corrupting yaw/pitch
-        g_ok = Vector3(x=-0.3, y=0.5, z=0.0)
-        g_bad = Vector3(x=float('inf'), y=float('nan'), z=0.0)
+        # NaN/Inf GimbalSetpoint must be rejected without corrupting ENU->NED yaw/pitch
+        g_ok = GimbalSetpoint(azimuth=0.0, elevation=math.radians(-18.0))
+        g_bad = GimbalSetpoint(azimuth=float('inf'), elevation=float('nan'))
         node._gimbal_callback(g_ok)
         node._gimbal_callback(g_bad)
-        assert math.isclose(node.gimbal_target_pitch_rad, -0.3, abs_tol=1e-6)
-        assert math.isclose(node.gimbal_target_yaw_ned, 0.5, abs_tol=1e-6)
+        assert math.isclose(node.gimbal_target_pitch_rad, math.radians(-18.0), abs_tol=1e-6)
+        assert math.isclose(node.gimbal_target_yaw_ned, math.pi / 2.0, abs_tol=1e-6)
 
         # Switching ATTACK -> PATROL and stepping with NaN vx/vy must produce finite TrajectorySetpoint
         m_atk = String()
@@ -647,3 +649,161 @@ def test_min_track_alt_runtime_param_set_warn_and_bypass():
             node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
+
+def test_gimbal_setpoint_drives_px4_without_target_ref_alt_override():
+    """Verify GimbalSetpoint azimuth/elevation directly control PX4 gimbal without target_ref_alt override."""
+    rclpy.init()
+    node = None
+    try:
+        node, cmds, _offboards, _trajs = _setup_node(heartbeat_timeout=1.5)
+        node._status_callback(
+            _make_status(VehicleStatus.ARMING_STATE_ARMED, VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+        )
+        node.flight_phase = 'AIRBORNE'
+        node.gimbal_configured = True
+        node._local_pos_callback(_make_lpos(0.0, 0.0, -25.0))
+        node._target_callback(_make_target(10.0, 0.0, 5.5))
+        node._heartbeat_callback(Empty())
+
+        # Send ENU East (0 rad -> +90 deg NED yaw), +8 deg up (should NOT be overridden by target_ref_alt=5.5)
+        g = GimbalSetpoint()
+        g.header.frame_id = 'world'
+        g.azimuth = 0.0
+        g.elevation = math.radians(8.0)
+        node._gimbal_callback(g)
+
+        cmds.msgs.clear()
+        node.last_gimbal_sent_time = 0.0
+        node._update_px4_gimbal(time.time())
+        gimbal_cmds = [
+            c for c in cmds.msgs if c.command == VehicleCommand.VEHICLE_CMD_DO_GIMBAL_MANAGER_PITCHYAW
+        ]
+        assert len(gimbal_cmds) == 1
+        assert math.isclose(gimbal_cmds[0].param1, 8.0, abs_tol=1e-4)
+        assert math.isclose(gimbal_cmds[0].param2, 90.0, abs_tol=1e-4)
+
+        # After gimbal_timeout_s expires, fall back cleanly to target PoseStamped tracking
+        node.last_gimbal_recv_time = time.time() - (node.gimbal_timeout_s + 0.5)
+        node.last_gimbal_sent_time = 0.0
+        cmds.msgs.clear()
+        node._update_px4_gimbal(time.time())
+        fallback_cmds = [
+            c for c in cmds.msgs if c.command == VehicleCommand.VEHICLE_CMD_DO_GIMBAL_MANAGER_PITCHYAW
+        ]
+        assert len(fallback_cmds) == 1
+        assert fallback_cmds[0].param1 < 0.0  # target z=5.5 < drone alt=25.0 -> looking down
+    finally:
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+def test_fc_status_reports_heartbeat_age_ms():
+    """Verify fc_status DiagnosticStatus exposes heartbeat_age_ms for center_node health tracking."""
+    rclpy.init()
+    node = None
+    try:
+        node, _cmds, _offboards, _trajs = _setup_node(heartbeat_timeout=1.5)
+        diags = _CapturePub()
+        node.fc_status_pub = diags
+        node._local_pos_callback(_make_lpos(0.0, 0.0, 0.0))
+
+        # Before any heartbeat arrives: -1.0 ms
+        node.last_diag_pub_time = 0.0
+        node._publish_fc_diagnostics(time.time())
+        assert len(diags.msgs) == 1
+        assert isinstance(diags.msgs[0], DiagnosticStatus)
+        kv_map = {kv.key: kv.value for kv in diags.msgs[0].values}
+        assert 'heartbeat_age_ms' in kv_map
+        assert math.isclose(float(kv_map['heartbeat_age_ms']), -1.0, abs_tol=1e-6)
+
+        # After receiving heartbeat: non-negative age in ms
+        node._heartbeat_callback(Empty())
+        node.last_heartbeat_time -= 0.12
+        node.last_diag_pub_time = 0.0
+        node._publish_fc_diagnostics(time.time())
+        assert len(diags.msgs) == 2
+        kv_map2 = {kv.key: kv.value for kv in diags.msgs[1].values}
+        age_ms = float(kv_map2['heartbeat_age_ms'])
+        assert 100.0 <= age_ms <= 500.0
+    finally:
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+def test_launch_v2_tri_cam_and_v1_legacy_profiles_and_model_sdf():
+    """Verify v2_tri_cam (omni_0/omni_1/camera_high) and v1_legacy launch profiles plus x500_v2_cam_test SDF."""
+    import xml.etree.ElementTree as ET
+
+    pkg_root = Path(__file__).resolve().parent.parent
+    sdf_path = pkg_root / 'sim' / 'models' / 'x500_v2_cam_test' / 'model.sdf'
+    assert sdf_path.is_file()
+    root = ET.fromstring(sdf_path.read_text(encoding='utf-8'))
+    sensors = {s.attrib['name']: s.attrib['type'] for s in root.findall('.//sensor')}
+    assert sensors == {
+        'omni_0': 'wideanglecamera',
+        'omni_1': 'wideanglecamera',
+        'camera_high': 'camera',
+    }
+
+    def _collect_relays(launch_file, overrides=None):
+        lpath = pkg_root / 'launch' / launch_file
+        spec = importlib.util.spec_from_file_location(f'mod_{launch_file}', lpath)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        ld = mod.generate_launch_description()
+        ctx = LaunchContext()
+        relays = []
+        for ent in ld.entities:
+            if hasattr(ent, 'name') and hasattr(ent, 'default_value') and ent.default_value is not None:
+                ctx.launch_configurations[ent.name] = ''.join(sub.perform(ctx) for sub in ent.default_value)
+                if overrides and ent.name in overrides:
+                    ctx.launch_configurations[ent.name] = str(overrides[ent.name])
+            elif ent.__class__.__name__ == 'Node':
+                if ent.condition is not None and not ent.condition.evaluate(ctx):
+                    continue
+                for p_entry in (ent.__dict__.get('_Node__parameters') or ()):
+                    if not isinstance(p_entry, dict):
+                        continue
+                    resolved = {}
+                    for k, v in p_entry.items():
+                        if isinstance(k, str):
+                            key = k
+                        elif isinstance(k, (list, tuple)):
+                            key = ''.join(s.perform(ctx) if hasattr(s, 'perform') else str(s) for s in k)
+                        else:
+                            key = k.perform(ctx)
+                        if hasattr(v, 'evaluate'):
+                            resolved[key] = v.evaluate(ctx)
+                        elif isinstance(v, (list, tuple)):
+                            text = ''.join(s.perform(ctx) if hasattr(s, 'perform') else str(s) for s in v)
+                            resolved[key] = yaml.safe_load(text)
+                        else:
+                            raw = v.perform(ctx) if hasattr(v, 'perform') else v
+                            resolved[key] = yaml.safe_load(raw) if isinstance(raw, str) else raw
+                    if 'out_namespace' in resolved:
+                        relays.append(resolved)
+        return relays
+
+    single_v2 = _collect_relays('flight_ctrl_single.launch.py', {'qos_reliability': 'reliable'})
+    assert [(r['drone_id'], r['out_namespace'], r['gz_model'], r['qos_reliability']) for r in single_v2] == [
+        ('drone_1', 'omni_0', 'x500_v2_cam_test_0', 'reliable'),
+        ('drone_1', 'omni_1', 'x500_v2_cam_test_0', 'reliable'),
+        ('drone_1', 'camera_high', 'x500_v2_cam_test_0', 'reliable'),
+    ]
+
+    swarm_v2 = _collect_relays('flight_ctrl_swarm.launch.py')
+    assert len(swarm_v2) == 9
+    assert {r['out_namespace'] for r in swarm_v2} == {'omni_0', 'omni_1', 'camera_high'}
+    assert all(r['gz_model'].startswith('x500_v2_cam_test_') for r in swarm_v2)
+
+    swarm_v1 = _collect_relays('flight_ctrl_swarm.launch.py', {'camera_profile': 'v1_legacy'})
+    assert [(r['drone_id'], r['out_namespace'], r['gz_model']) for r in swarm_v1] == [
+        ('drone_1', 'camera', 'x500_down_cam_0'),
+        ('drone_2', 'camera', 'x500_down_cam_1'),
+        ('drone_3', 'camera', 'x500_down_cam_2'),
+    ]

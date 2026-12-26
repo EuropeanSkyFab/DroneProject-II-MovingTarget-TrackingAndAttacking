@@ -20,6 +20,8 @@ setup(
             glob(os.path.join('sim', 'config', '*.yaml'))),
         (os.path.join('share', package_name, 'sim', 'models', 'x500_down_cam'),
             glob(os.path.join('sim', 'models', 'x500_down_cam', '*'))),
+        (os.path.join('share', package_name, 'sim', 'models', 'x500_v2_cam_test'),
+            glob(os.path.join('sim', 'models', 'x500_v2_cam_test', '*'))),
         (os.path.join('share', package_name, 'sim', 'models', 'red_target_uav'),
             glob(os.path.join('sim', 'models', 'red_target_uav', '*'))),
         (os.path.join('share', package_name, 'sim', 'models', 'arena_assets'),

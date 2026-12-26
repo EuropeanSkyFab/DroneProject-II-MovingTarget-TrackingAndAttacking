@@ -8,9 +8,9 @@ camera_relay_node.py —— 机载相机数据桥接与系统时间戳同步节�
      同时也保留 source_mode='ros2' 兼容模式。
   2. 在全系统禁用 use_sim_time 的约束下，将仿真零点时间戳对齐到系统墙钟基准，
      同时保留帧间真实采集间隔，防止被 center_node.py 的 0.5s 延迟检查误杀。
-  3. 发布到《课题二内部接口规范 V3.0》规定的标准话题：
-       - /{drone_id}/camera/image_raw
-       - /{drone_id}/camera/camera_info
+  3. 发布到《课题二内部接口规范》规定的多路相机标准话题：
+       - /{drone_id}/{out_namespace}/image_raw
+       - /{drone_id}/{out_namespace}/camera_info
 """
 
 import array
@@ -20,7 +20,13 @@ from typing import Optional
 import rclpy
 from builtin_interfaces.msg import Time as RosTime
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+    qos_profile_sensor_data,
+)
 from sensor_msgs.msg import CameraInfo, Image
 
 
@@ -34,8 +40,21 @@ _GZ_PIXEL_FORMAT_TO_ROS = {
 }
 
 
+def build_camera_qos(reliability: str) -> QoSProfile:
+    """构造相机图像与内参的发布/订阅 QoS（默认 best_effort，可临时切为 reliable 适配未改端）。"""
+    mode = str(reliability or 'best_effort').strip().lower()
+    if mode == 'reliable':
+        return QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=5,
+        )
+    return qos_profile_sensor_data
+
+
 class CameraRelayNode(Node):
-    """单机相机图像/内参标准化与时间戳对齐转发节点。"""
+    """单机单路相机图像/内参标准化与时间戳对齐转发节点。"""
 
     def __init__(self) -> None:
         super().__init__('camera_relay_node')
@@ -50,6 +69,10 @@ class CameraRelayNode(Node):
         self.declare_parameter('in_image_topic', '/gz/drone_1/camera/image_raw')
         self.declare_parameter('in_info_topic', '/gz/drone_1/camera/camera_info')
         self.declare_parameter('restamp_to_wall_clock', True)
+        self.declare_parameter('qos_reliability', 'best_effort')
+        self.declare_parameter('distortion_model', 'plumb_bob')
+        self.declare_parameter('override_equidistant_intrinsics', False)
+        self.declare_parameter('horizontal_fov_rad', 3.14159265)
 
         p = self.get_parameter
         self.drone_id: str = str(p('drone_id').value)
@@ -62,25 +85,38 @@ class CameraRelayNode(Node):
         in_img: str = str(p('in_image_topic').value)
         in_info: str = str(p('in_info_topic').value)
         self.restamp: bool = bool(p('restamp_to_wall_clock').value)
+        raw_rel: str = str(p('qos_reliability').value).strip().lower()
+        if raw_rel not in ('best_effort', 'reliable'):
+            self.get_logger().warn(
+                f'[{self.drone_id}] 未知 qos_reliability={raw_rel}，已回退为 best_effort'
+            )
+            raw_rel = 'best_effort'
+        self.qos_reliability: str = raw_rel
+        self.distortion_model: str = str(p('distortion_model').value).strip() or 'plumb_bob'
+        self.override_equidistant_intrinsics: bool = bool(p('override_equidistant_intrinsics').value)
+        self.horizontal_fov_rad: float = float(p('horizontal_fov_rad').value)
 
         # wall_ns - sim_ns 偏移量（首次收到仿真戳时锁定，保留相对帧间时间间隔）
         self._wall_sim_offset_ns: Optional[int] = None
 
+        cam_qos = build_camera_qos(self.qos_reliability)
         self.pub_img = self.create_publisher(
-            Image, f'/{self.drone_id}/{self.out_ns}/image_raw', qos_profile_sensor_data
+            Image, f'/{self.drone_id}/{self.out_ns}/image_raw', cam_qos
         )
         self.pub_info = self.create_publisher(
-            CameraInfo, f'/{self.drone_id}/{self.out_ns}/camera_info', qos_profile_sensor_data
+            CameraInfo, f'/{self.drone_id}/{self.out_ns}/camera_info', cam_qos
         )
 
         self._gz_node = None
         if self.source_mode == 'gz_transport':
             self._init_gz_transport()
         else:
-            self.create_subscription(Image, in_img, self._image_cb, qos_profile_sensor_data)
-            self.create_subscription(CameraInfo, in_info, self._info_cb, qos_profile_sensor_data)
+            self.create_subscription(Image, in_img, self._image_cb, cam_qos)
+            self.create_subscription(CameraInfo, in_info, self._info_cb, cam_qos)
             self.get_logger().info(
-                f'[{self.drone_id}] 相机转发节点(ROS2模式)已启动: {in_img} -> /{self.drone_id}/camera/image_raw'
+                f'[{self.drone_id}] 相机转发节点(ROS2模式)已启动: '
+                f'{in_img} -> /{self.drone_id}/{self.out_ns}/image_raw '
+                f'(qos={self.qos_reliability}, dist={self.distortion_model})'
             )
 
     def _init_gz_transport(self) -> None:
@@ -102,7 +138,9 @@ class CameraRelayNode(Node):
         self._gz_node.subscribe(image_pb2.Image, gz_img_topic, self._gz_image_cb)
         self._gz_node.subscribe(camera_info_pb2.CameraInfo, gz_info_topic, self._gz_info_cb)
         self.get_logger().info(
-            f'[{self.drone_id}] 相机直连桥接(gz.transport13)已启动: {gz_img_topic} -> /{self.drone_id}/{self.out_ns}/image_raw'
+            f'[{self.drone_id}] 相机直连桥接(gz.transport13)已启动: '
+            f'{gz_img_topic} -> /{self.drone_id}/{self.out_ns}/image_raw '
+            f'(qos={self.qos_reliability}, dist={self.distortion_model})'
         )
 
     def _align_stamp_sec_nsec(self, sec: int, nanosec: int) -> RosTime:
@@ -138,6 +176,24 @@ class CameraRelayNode(Node):
     def _align_stamp(self, msg_stamp) -> RosTime:
         return self._align_stamp_sec_nsec(int(msg_stamp.sec), int(msg_stamp.nanosec))
 
+    def _apply_camera_info_overrides(self, ros_info: CameraInfo) -> CameraInfo:
+        """统一填充畸变模型，并在 Gazebo wideanglecamera 内参缺失时按等距投影 r = f*theta 合成 K/P。"""
+        ros_info.distortion_model = self.distortion_model
+        if (
+            self.override_equidistant_intrinsics
+            and self.horizontal_fov_rad > 1e-6
+            and int(ros_info.width) > 0
+            and int(ros_info.height) > 0
+        ):
+            f_eq = float(ros_info.width) / float(self.horizontal_fov_rad)
+            cx = float(ros_info.width) * 0.5
+            cy = float(ros_info.height) * 0.5
+            ros_info.k = [f_eq, 0.0, cx, 0.0, f_eq, cy, 0.0, 0.0, 1.0]
+            ros_info.p = [f_eq, 0.0, cx, 0.0, 0.0, f_eq, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
+            if len(ros_info.d) == 0:
+                ros_info.d = [0.0, 0.0, 0.0, 0.0]
+        return ros_info
+
     # -------------------- gz.transport13 回调 --------------------
     def _gz_image_cb(self, gz_msg) -> None:
         if not rclpy.ok():
@@ -167,7 +223,6 @@ class CameraRelayNode(Node):
         ros_info.header.frame_id = f'{self.drone_id}_{self.out_ns}_optical_link'
         ros_info.height = int(gz_msg.height)
         ros_info.width = int(gz_msg.width)
-        ros_info.distortion_model = 'plumb_bob'
         if len(gz_msg.distortion.k) > 0:
             ros_info.d = [float(v) for v in gz_msg.distortion.k]
         else:
@@ -180,7 +235,7 @@ class CameraRelayNode(Node):
             ros_info.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
         if len(gz_msg.projection.p) == 12:
             ros_info.p = [float(v) for v in gz_msg.projection.p]
-        self.pub_info.publish(ros_info)
+        self.pub_info.publish(self._apply_camera_info_overrides(ros_info))
 
     # -------------------- ROS 2 兼容回调 --------------------
     def _image_cb(self, msg: Image) -> None:
@@ -193,7 +248,7 @@ class CameraRelayNode(Node):
         out = copy.deepcopy(msg)
         out.header.stamp = self._align_stamp(msg.header.stamp)
         out.header.frame_id = f'{self.drone_id}_{self.out_ns}_optical_link'
-        self.pub_info.publish(out)
+        self.pub_info.publish(self._apply_camera_info_overrides(out))
 
 
 def main(args=None) -> None:
