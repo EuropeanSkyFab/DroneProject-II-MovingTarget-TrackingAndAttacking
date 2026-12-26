@@ -336,9 +336,9 @@
       <motorType>velocity</motorType>
     </plugin>
 
-    <!-- 1. 前向全向相机 omni_0（与黑鸟机头 +X_mesh 同向） -->
+    <!-- 1. 前向全向相机 omni_0（与黑鸟机头 +X_mesh 同向，略超鼻尖 0.214m 避免中心视野遮挡） -->
     <link name="omni_0_link">
-      <pose relative_to="base_link">0.0 0.0 0.16 0 -1.57079633 0</pose>
+      <pose relative_to="base_link">0.0 0.0 0.22 0 -1.57079633 0</pose>
       <inertial>
         <mass>0.01</mass>
         <inertia><ixx>5e-6</ixx><ixy>0</ixy><ixz>0</ixz><iyy>5e-6</iyy><iyz>0</iyz><izz>5e-6</izz></inertia>

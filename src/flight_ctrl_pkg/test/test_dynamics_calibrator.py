@@ -11,6 +11,7 @@ from flight_ctrl_pkg.dynamics_calibrator import (
     analyze_lpos_segment,
     analyze_odom_segment,
     compute_rolling_steady_speed,
+    find_px4_params_file,
     parse_px4_params_file,
 )
 
@@ -65,6 +66,8 @@ def test_analyze_lpos_segment_and_params_parser():
     bb_snap = parse_px4_params_file(bb_path)
     assert bb_snap['GF_MAX_HOR_DIST'] == '1500.0'
     assert bb_snap['MPC_XY_VEL_MAX'] == '30.0'
+    assert find_px4_params_file('blackbird').name == 'px4-blackbird.params'
+    assert find_px4_params_file('x500').name == 'px4-rc.params'
 
 
 def test_dynamics_calibrator_launch_default_dist():
@@ -83,3 +86,5 @@ def test_dynamics_calibrator_launch_default_dist():
             defaults[entity.name] = ''.join(sub.perform(ctx) for sub in entity.default_value)
     assert defaults['step_dist'] == '45.0'
     assert defaults['px4_ns'] == ''
+    assert defaults['vehicle_profile'] == 'blackbird'
+    assert defaults['attack_target_speed'] == '200.0'

@@ -387,11 +387,13 @@ class DynamicsCalibrator(Node):
         a_ref = max(a_lpos_max, a_odom_max, 0.5)
         r_min = (v_cruise_steady ** 2 / a_ref) if v_cruise_steady > 0.1 else 0.0
 
-        params_snap = parse_px4_params_file(find_px4_params_file(self.vehicle_profile))
+        params_path = find_px4_params_file(self.vehicle_profile)
+        params_snap = parse_px4_params_file(params_path)
+        params_label = f'scripts/{params_path.name}' if params_path is not None else 'px4 params'
         params_lines = (
             '\n'.join(f'    {k:<16} = {v}' for k, v in params_snap.items())
             if params_snap
-            else '    (未找到 px4-rc.params)'
+            else f'    (未找到 {params_label})'
         )
 
         report = (
@@ -407,7 +409,7 @@ class DynamicsCalibrator(Node):
             f'| a_px4 = {a_lpos_atk:.2f} m/s^2 (p95={atk.get("p95_acc_lpos", 0.0):.2f})\n'
             f'  汇总指标  : a_odom_max = {a_odom_max:.2f} m/s^2 | a_px4_max = {a_lpos_max:.2f} m/s^2 '
             f'| yaw_rate = {yr_deg:.1f} deg/s | R_min(估) = {r_min:.2f} m\n'
-            '  PX4 参数快照 (scripts/px4-rc.params):\n'
+            f'  PX4 参数快照 ({params_label}):\n'
             f'{params_lines}\n'
             '============================================================'
         )
