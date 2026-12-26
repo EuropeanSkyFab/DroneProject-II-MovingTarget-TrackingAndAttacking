@@ -14,10 +14,10 @@ PARAMS = PlanParams(
     v_max_attack=12.40,
     a_max=9.79,
     yaw_rate_max=172.4 * 3.141592653589793 / 180.0,
-    max_step=0.30,
-    max_step_track=0.225,
-    max_step_intercept=0.38,
-    max_step_attack=0.62,
+    max_step=0.12,
+    max_step_track=0.09,
+    max_step_intercept=0.152,
+    max_step_attack=0.248,
 )
 OWN = (0.0, 0.0, 10.0)
 
@@ -39,20 +39,20 @@ def _jump(a, b) -> float:
 
 @pytest.mark.parametrize(
     "action,limit",
-    (("TRACK", 0.225), ("INTERCEPT", 0.38), ("ATTACK", 0.62)),
+    (("TRACK", 0.09), ("INTERCEPT", 0.152), ("ATTACK", 0.248)),
 )
 def test_action_plan_jump_respects_step(action, limit, measured):
-    """场景：目标在 40 m 外，连续两帧规划同一动作。
+    """场景：目标在 40 m 外，50 Hz 连续两帧规划同一动作。
 
     预期：TRACK/INTERCEPT 首帧到己方与第二帧跳变均不超过动作上限；
-    ATTACK 在 P2 不再裁回 own + 0.62 m（首帧点领先机体 > max_tether=3.8 m），
-    仅在护栏对 p_prev 保持 0.62 m 步长约束。
+    ATTACK 在 P2 不再裁回 own + 0.248 m（首帧点领先机体 > max_tether=3.8 m），
+    仅在护栏对 p_prev 保持 0.248 m 步长约束。
     """
     runtime = DroneRuntime.create(PARAMS)
     now = 100.0
     first = plan_drone(runtime, action, OWN, _target(now), now, now, PARAMS)
     second = plan_drone(
-        runtime, action, OWN, _target(now + 0.05), now + 0.05, now + 0.05, PARAMS
+        runtime, action, OWN, _target(now + 0.02), now + 0.02, now + 0.02, PARAMS
     )
 
     assert first.point is not None

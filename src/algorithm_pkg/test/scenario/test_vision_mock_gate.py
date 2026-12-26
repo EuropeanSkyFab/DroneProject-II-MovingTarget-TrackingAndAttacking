@@ -16,7 +16,7 @@ from support.vision_mock import MockVision
 from support.params import PRODUCTION_PARAMS
 
 
-DT = 0.05
+DT = 0.02
 T_START = 100.0
 RUN_SECONDS = 5.5
 WARMUP = 0.5
@@ -46,9 +46,9 @@ def _error(position, truth) -> float:
 def test_vision_mock_noise_dropout_gate(measured, scenario_chart):
     """场景：TRACK，视觉延迟 0.3 s、位置噪声 0.1 m，2.0～2.4 s 丢帧。
 
-    预期：正常段 NORMAL；丢帧后目标年龄 >0.5 s，进 L1 外推，不出现
-    NO_PLAN；丢帧结束后回 NORMAL；预测误差 <=0.5 m。L0→L1 的第一帧
-    受 n_enter=2 滞回影响，可能不发点，最多 1 帧。
+    预期：正常段 NORMAL；丢帧后目标年龄 >0.45 s，进 L1 外推，不出现
+    NO_PLAN；丢帧结束后回 NORMAL；预测误差 <=0.5 m。L0→L1 前
+    受 n_enter=5 滞回影响，最多 4 帧（0.08 s）不发点。
     """
     mock = MockVision(
         delay=0.3,
@@ -73,7 +73,7 @@ def test_vision_mock_noise_dropout_gate(measured, scenario_chart):
         "#D9D9D9",
     )
     scenario_chart.note(
-        "参数：生产基线 v_max=4.50、分档步长 0.225/0.38/0.62、"
+        "参数：生产基线 v_max=4.50、50 Hz 分档步长 0.09/0.152/0.248、"
         "max_pred_age=0.45、t_extrap_max=1.0；action=TRACK。\n"
         "mock：延迟 0.3 s + 高斯噪声 σ=0.1 m + 丢帧 0.4 s；"
         "真实视觉未交付，这是假设输入。"
@@ -139,7 +139,7 @@ def test_vision_mock_noise_dropout_gate(measured, scenario_chart):
     assert post[-1]["level"] == "NORMAL"
     assert "NO_PLAN" not in levels
     missing = [record for record in post if record["point"] is None]
-    assert len(missing) <= 1
+    assert len(missing) <= PRODUCTION_PARAMS.n_enter - 1
     assert all(
         record["level"] == "NORMAL" and record["reason"] == "target_too_old"
         for record in missing

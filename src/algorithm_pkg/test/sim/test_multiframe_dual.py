@@ -20,7 +20,7 @@ from algorithm_pkg.adapter_core import (
 from support.params import PRODUCTION_PARAMS
 
 
-DT = 0.05
+DT = 0.02
 T_START = 100.0
 DURATION = 4.0
 TARGET = (20.0, 0.0, 10.0)

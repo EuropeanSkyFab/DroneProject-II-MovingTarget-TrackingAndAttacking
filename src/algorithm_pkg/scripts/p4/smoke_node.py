@@ -10,10 +10,10 @@ import json
 import time
 
 import rclpy
-from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from std_msgs.msg import String
+from vision_pkg_interfaces.msg import Target, TargetArray
 
 PHASE = [
     (0.30, "TAKEOFF"),
@@ -31,7 +31,7 @@ class Smoke(Node):
         super().__init__("p4_smoke")
         self.state_pub = self.create_publisher(Odometry, "/drone_1/state", 10)
         self.vision_pub = self.create_publisher(
-            PoseStamped, "/vision/target_pose", 10
+            TargetArray, "/vision/targets", 10
         )
         self.cmd_pub = self.create_publisher(String, "/strategy/cmd", 10)
         self.create_subscription(
@@ -40,7 +40,7 @@ class Smoke(Node):
         self.messages: list[tuple[float, float, dict]] = []
         self.start = time.monotonic()
         self.sent: set[int] = set()
-        self.create_timer(0.05, self._tick)
+        self.create_timer(0.02, self._tick)
 
     def _now_msg_stamp(self):
         return self.get_clock().now().to_msg()
@@ -56,13 +56,24 @@ class Smoke(Node):
         state.pose.pose.position.z = 10.0
         self.state_pub.publish(state)
 
-        target = PoseStamped()
-        target.header.stamp = self._now_msg_stamp()
-        target.header.frame_id = "world"
-        target.pose.position.x = 10.0 + 14.0 * elapsed
-        target.pose.position.y = 0.0
-        target.pose.position.z = 10.0
-        self.vision_pub.publish(target)
+        stamp = self._now_msg_stamp()
+        arr = TargetArray()
+        arr.header.stamp = stamp
+        arr.header.frame_id = "world"
+        target = Target()
+        target.id = 1
+        target.class_id = Target.CLASS_MULTIROTOR
+        target.source = Target.SOURCE_HIGH
+        target.position.x = 10.0 + 14.0 * elapsed
+        target.position.y = 0.0
+        target.position.z = 10.0
+        target.confidence = 0.95
+        cov = [0.0] * 36
+        cov[0] = cov[7] = cov[14] = 1.0
+        target.covariance = cov
+        target.stamp = stamp
+        arr.targets.append(target)
+        self.vision_pub.publish(arr)
 
         for index, (at, action) in enumerate(PHASE):
             if elapsed >= at and index not in self.sent:
@@ -99,10 +110,10 @@ def main() -> int:
     track = window(node.messages, 0.9, 2.2)
     checks.append(
         (
-            "TRACK 发受限预测点(own+0.225)",
-            len(track) >= 5
+            "TRACK 发受限预测点(own+0.09 @ 50Hz)",
+            len(track) >= 10
             and all(d.get("action") == "TRACK" for _, _, d in track)
-            and all(abs(float(d.get("x", 0.0)) - 0.225) < 0.05 for _, _, d in track)
+            and all(abs(float(d.get("x", 0.0)) - 0.09) < 0.03 for _, _, d in track)
             and all(abs(float(d.get("z", 0.0)) - 10.0) < 0.05 for _, _, d in track),
             f"count={len(track)}, sample={track[-1][2] if track else None}",
         )

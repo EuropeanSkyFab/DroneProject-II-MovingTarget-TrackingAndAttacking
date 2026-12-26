@@ -1,6 +1,6 @@
 """失效注入探针：只跑 algorithm_node，注入 7 类异常，读日志断言降级。
 
-场景（本机时间轴，20Hz）：
+场景（本机时间轴，50Hz）：
   0.5  TRACK
   2.0-2.6  目标短断流 0.6s        -> NORMAL->EXTRAPOLATING
   4.0-6.2  目标长断流 2.2s        -> EXTRAPOLATING->HOLDING（重捕获引导点继续发）
@@ -39,7 +39,7 @@ class FaultProbe(Node):
         self.start = time.monotonic()
         self.track_sent = False
         self.one_shots = set()
-        self.timer = self.create_timer(0.05, self.tick)
+        self.timer = self.create_timer(0.02, self.tick)
 
     def now(self):
         return time.monotonic() - self.start

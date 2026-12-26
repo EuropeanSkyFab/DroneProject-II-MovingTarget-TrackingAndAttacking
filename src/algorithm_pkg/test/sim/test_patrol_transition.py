@@ -1,11 +1,11 @@
 """多帧 PATROL 交接：废弃指令拒绝、停发清锚、常规档平滑恢复。
 
-模拟一次完整的 PATROL 业务切换周期（20 Hz，生产基线）：
+模拟一次完整的 PATROL 业务切换周期（50 Hz，生产基线）：
 - 0.00～1.00 s：HOVER 固定锚点 (0,0,10)；
 - 1.00 s：收到已废弃 RESUME_PATROL → 校验层拒绝并维持 HOVER 继续发锚点；
 - 1.50～3.50 s：切入 PATROL（2.00～3.50 s 期间目标丢失、且飞机在中枢驱动下
   以常规档 4.5 m/s 爬升至 20 m 巡逻区）→ 规划立刻停发、清空锚点、FSM 保持 NORMAL；
-- 3.50～6.00 s：目标重新出现，切回 TRACK → 按常规档 0.225 步长平滑接管，无旧锚残留。
+- 3.50～6.00 s：目标重新出现，切回 TRACK → 按常规档 50 Hz 步长 0.09 平滑接管，无旧锚残留。
 """
 
 from math import hypot
@@ -22,7 +22,7 @@ from algorithm_pkg.plan_types import mode_after_command
 from algorithm_pkg.validators import CmdCode, validate_cmd
 from support.params import PRODUCTION_PARAMS
 
-DT = 0.05
+DT = 0.02
 T_START = 100.0
 RUN_SECONDS = 6.0
 PATROL_WP = (9.0, 4.0, 20.0)
@@ -50,14 +50,14 @@ def test_multiframe_patrol_handoff_and_deprecated_rejection(
 ):
     """场景：HOVER → 收到废弃 RESUME_PATROL → 切 PATROL 停发并丢失目标 → 切 TRACK 恢复。
 
-    操作：以 20 Hz 运行 plan_drone() 共 6.0 s；在 1.00 s 注入 RESUME_PATROL，
+    操作：以 50 Hz 运行 plan_drone() 共 6.0 s；在 1.00 s 注入 RESUME_PATROL，
           1.50 s 切 PATROL，2.00～3.50 s 断掉目标流，3.50 s 切回 TRACK。
-    输入：生产基线（常规档 4.50 m/s、TRACK 步长 0.225 m/帧）。
+    输入：生产基线（常规档 4.50 m/s、50 Hz TRACK 步长 0.09 m/帧）。
     预期：
     1. 1.00 s 收到 RESUME_PATROL 返回 INVALID/cmd_deprecated_action，模式维持 HOVER；
     2. 1.50 s 切入 PATROL 立即停发（point=None，reason=patrol_center_generated），
        清空 hover_anchor；即便 2.00～3.50 s 目标丢失，FSM 始终保持 NORMAL；
-    3. 3.50 s 切回 TRACK 立即恢复 NORMAL 发点，且第一步相对己方受 0.225 m 限制，
+    3. 3.50 s 切回 TRACK 立即恢复 NORMAL 发点，且第一步相对己方受 0.09 m 限制，
        不沿用旧 HOVER 锚点或交战步长。
     """
     buffer = TargetBuffer()
@@ -70,10 +70,10 @@ def test_multiframe_patrol_handoff_and_deprecated_rejection(
 
     scenario_chart.configure(
         headline="PATROL 交接：拒收废弃指令，停发清锚且不降级，恢复常规档跟踪",
-        subtitle="HOVER → 1.0 s 拒收 RESUME_PATROL → 1.5 s PATROL 停发（高 20 m，4.5 m/s）→ 3.5 s TRACK 恢复；生产基线。",
+        subtitle="HOVER → 1.0 s 拒收 RESUME_PATROL → 1.5 s PATROL 停发（高 20 m，4.5 m/s）→ 3.5 s TRACK 恢复；50 Hz 生产基线。",
     )
     scenario_chart.note(
-        "参数：生产基线 v_max=4.50 m/s、TRACK/PATROL 步长 0.225 m/帧。\n"
+        "参数：生产基线 v_max=4.50 m/s、50 Hz TRACK/PATROL 步长 0.09 m/帧。\n"
         "事件：1.00 s 拒收 RESUME_PATROL；1.50 s 切 PATROL 停发；"
         "2.00 s 目标丢失（FSM 不进 L1/L2/L3）；3.50 s 切回 TRACK 恢复。\n"
         "注意：1.50～3.50 s 规划停发，己方由中枢按 4.5 m/s 飞往 20 m 巡逻点（3D 见同名 __3d 图）。"
@@ -162,7 +162,7 @@ def test_multiframe_patrol_handoff_and_deprecated_rejection(
     assert not should_publish(records[1.50][1])
     assert records[1.50][1].reason == "patrol_center_generated"
     assert records[1.50][1].level == "NORMAL"
-    assert runtime.hover_anchor is None or records[3.45][1].point is None
+    assert runtime.hover_anchor is None or records[3.48][1].point is None
     assert patrol_drop_seen
 
     assert records[3.50][0] == "TRACK"
@@ -171,7 +171,7 @@ def test_multiframe_patrol_handoff_and_deprecated_rejection(
     assert should_publish(first_track_res)
     assert first_track_res.level == "NORMAL"
     first_step = _distance(first_track_own, first_track_res.point)
-    assert first_step == pytest.approx(0.225, abs=1e-6)
+    assert first_step == pytest.approx(0.09, abs=1e-6)
     assert records[6.00][0] == "TRACK"
     assert _distance(records[6.00][2], records[6.00][3]) < _distance(
         records[3.50][2], records[3.50][3]

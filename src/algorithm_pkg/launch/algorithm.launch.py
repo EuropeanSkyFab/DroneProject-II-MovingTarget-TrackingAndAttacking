@@ -19,17 +19,17 @@ def generate_launch_description():
                 # 三机不一致时算法会接受指令但不发对应飞机的点。
                 {'drone_ids': ['drone_1', 'drone_2', 'drone_3']},
 
-                # 规划定时器频率；中枢消费是 20Hz，两者不要差太多。
-                {'publish_rate_hz': 20.0},
+                # 规划定时器频率；中枢定时器已改为 50 Hz（0.02 s），两者对齐。
+                {'publish_rate_hz': 50.0},
 
-                # ! 本机实测口径：按 x500_down_cam 实测能力配置。
+                # ! 本机实测口径：按 x500_down_cam 实测能力配置（新机型 200 m/s 重标定前沿用）。
                 # ! 取值 14.69 / 9.79 / 172.4 来自理论注入后的复测；最终参数复测峰值
                 # ! 15.19 / 10.01 / 174.2，这里取偏保守的值。
                 # ! 学长理论值 23.59 / 10.82 / 185.2 只作参考，本仿真不可达，不要当验收目标。
                 # ! 改动前先看 docs/算法测试基本方法.md 第 8 章。
                 {'v_max': 4.50},            # V_cruise：理论 4.50，实测 5.49，保守取 4.50
-                {'v_max_intercept': 7.60},  # INTERCEPT 档：桥接 0.38×20 = 7.60
-                {'v_max_attack': 12.40},    # ATTACK 档：与桥接上限一致；实测约 6.2 m/s
+                {'v_max_intercept': 7.60},  # INTERCEPT 档：等效 0.152×50 = 7.60
+                {'v_max_attack': 12.40},    # ATTACK 档：等效 0.248×50 = 12.40
                 # ! a_max 保持 9.79：飞控在当前 PX4 v1.17 (MPC_ACC_HOR_MAX=10.5) 下
                 # ! 实测 INTERCEPT ax/ay 第 95 百分位为 9.72 m/s²、瞬时峰值 11.50 m/s²，
                 # ! 证明 10.5 上限可达。风险：9.79 略高于 95% 持续值 9.72，若个别转弯
@@ -54,36 +54,35 @@ def generate_launch_description():
                 {'max_alt': 50.0},
                 {'max_xy': 1000.0},
 
-                # ! 单帧最大跳变按动作分档，与桥接档位一致：
-                # ! TRACK 0.225（4.5 m/s×0.05）、INTERCEPT 0.38、ATTACK 0.62。
+                # ! 50 Hz 下单帧最大跳变按动作分档（原 20 Hz 步长 ÷ 2.5，保持速度上限不变）：
+                # ! TRACK 0.09（4.5 m/s×0.02）、INTERCEPT 0.152、ATTACK 0.248。
                 # ! max_step 只作兜底；参数来源见 README 参数表。
-                {'max_step': 0.30},
-                {'max_step_track': 0.225},
-                {'max_step_intercept': 0.38},
-                {'max_step_attack': 0.62},
+                {'max_step': 0.12},
+                {'max_step_track': 0.09},
+                {'max_step_intercept': 0.152},
+                {'max_step_attack': 0.248},
                 {'target_timeout': 0.5},
                 {'history_sec': 3.0},
 
-                # 视觉兼容：带协方差话题优先，无协方差话题在超时后回退。
-                {'vision_use_covariance': True},
-                {'vision_cov_topic': '/vision/target_pose_cov'},
-                {'vision_cov_max_var': 100.0},   # 米²；大于它视为位置不可信
-                {'vision_cov_min_z': -1e-3},     # 地面目标允许 z=0，1 mm 容差吸收负零
-                {'vision_legacy_timeout': 0.5},  # 带协方差话题停多久后回退
+                # 视觉接口 A（第二版）：/vision/targets (TargetArray) 过滤门限。
+                {'vision_topic': '/vision/targets'},
+                {'vision_max_var': 100.0},       # 米²；大于它视为位置不可信
+                {'vision_min_z': -1e-3},         # 地面目标允许 z=0，1 mm 容差吸收负零
+                {'vision_min_confidence': 0.0},  # [0, 1] 最低置信度门槛
 
                 # 没收到 /strategy/cmd 前的默认模式；HOVER 最安全。
                 {'default_action': 'HOVER'},
 
-                # ---------------- P3 异常降级参数（初值，待联调标定） ----------------
+                # ---------------- P3 异常降级参数（50 Hz 换算，保持原时间窗） ----------------
                 # 目标 0.5s 内正常、0.5~1.0s 外推、超过 1.0s 保持。
                 {'t_extrap_max': 1.0},
-                # 20Hz 下 n_enter=2 → 0.10s、n_exit=1 → 0.05s、
-                # n_recover=3 → 0.15s。
-                {'n_enter': 2},
-                {'n_exit': 1},
-                {'n_recover': 3},
-                {'max_step_recover': 0.2},
-                {'n_recover_step': 5},
+                # 50Hz 下 n_enter=5 → 0.10s、n_exit=3 → ≈0.06s、
+                # n_recover=8 → ≈0.16s、n_recover_step=13 → ≈0.26s。
+                {'n_enter': 5},
+                {'n_exit': 3},
+                {'n_recover': 8},
+                {'max_step_recover': 0.08},
+                {'n_recover_step': 13},
                 {'freq_anomaly_enabled': False},
                 {'freq_anomaly_threshold': 0.5},
                 {'freq_window_size': 20},

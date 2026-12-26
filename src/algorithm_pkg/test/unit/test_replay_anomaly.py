@@ -100,25 +100,25 @@ def feed_fresh(fsm, params, times, **kwargs):
 
 
 def test_replay_short_target_loss_uses_l1_and_recovers(measured):
-    """场景：目标正常 5 帧，丢失 3 帧（< t_extrap_max），再恢复。
+    """场景：目标正常 5 帧，丢失 0.3 s（15 帧 @ 50 Hz，< t_extrap_max），再恢复。
 
-    操作：10Hz 回放，丢帧期间 target=None。
-    输入：max_pred_age=0.5，t_extrap_max=1.0，n_enter=2，n_recover=3。
+    操作：50Hz 回放，丢帧期间 target=None。
+    输入：max_pred_age=0.5，t_extrap_max=1.0，n_enter=5，n_recover=8。
     预期：丢失期间出现 L1 外推点；恢复经过 HOLDING 确认后回到 NORMAL。
     """
     params = PlanParams()
     fsm = DegradeFSM(params)
-    prev = feed_fresh(fsm, params, [index * 0.1 for index in range(5)])
+    prev = feed_fresh(fsm, params, [index * 0.02 for index in range(5)])
 
     lost_levels = []
-    for index in range(3):
-        now = 0.5 + index * 0.1
+    for index in range(15):
+        now = 0.10 + index * 0.02
         prev = tick(fsm, params, now, target=None, prev_result=prev)
         lost_levels.append(prev.level)
 
     recovery_levels = []
-    for index in range(4):
-        now = 0.8 + index * 0.1
+    for index in range(10):
+        now = 0.40 + index * 0.02
         prev = tick(
             fsm,
             params,
@@ -163,8 +163,8 @@ def test_replay_long_target_loss_enters_l2_and_recovers(measured):
     assert lost_levels[-1] == DegradeLevel.HOLDING.value
 
     recovery_levels = []
-    for index in range(6):
-        now = 2.5 + index * 0.1
+    for index in range(10):
+        now = 2.5 + index * 0.02
         prev = tick(
             fsm,
             params,
@@ -283,19 +283,19 @@ def test_replay_reversed_stamps_are_dropped_without_degrade(measured):
 
 
 def test_replay_ego_lost_enters_l3_and_recovers(measured):
-    """场景：目标一直新鲜，但己方状态断流 3 帧。
+    """场景：目标一直新鲜，但己方状态断流 6 帧。
 
-    操作：先正常 5 帧，再 own=None 3 帧，然后恢复。
-    输入：n_enter=2，n_exit=1，n_recover=3。
+    操作：先正常 5 帧，再 own=None 6 帧，然后恢复。
+    输入：n_enter=5，n_exit=3，n_recover=8（50 Hz 默认）。
     预期：断流期进 L3；恢复先回 HOLDING，再回 NORMAL。
     """
     params = PlanParams()
     fsm = DegradeFSM(params)
-    prev = feed_fresh(fsm, params, [index * 0.1 for index in range(5)])
+    prev = feed_fresh(fsm, params, [index * 0.02 for index in range(5)])
 
     lost_levels = []
-    for index in range(3):
-        now = 0.5 + index * 0.1
+    for index in range(6):
+        now = 0.10 + index * 0.02
         prev = tick(
             fsm,
             params,
@@ -307,8 +307,8 @@ def test_replay_ego_lost_enters_l3_and_recovers(measured):
         lost_levels.append(prev.level)
 
     recovery_levels = []
-    for index in range(4):
-        now = 0.8 + index * 0.1
+    for index in range(10):
+        now = 0.22 + index * 0.02
         prev = tick(
             fsm,
             params,

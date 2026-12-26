@@ -20,7 +20,7 @@ from algorithm_pkg.adapter_core import (
 )
 from support.params import PRODUCTION_PARAMS
 
-DT = 0.05
+DT = 0.02
 T_START = 100.0
 LOSS_START = 2.0
 RUN_SECONDS = 8.0
@@ -49,7 +49,7 @@ def _step_toward(own, point, limit: float):
 def test_multiframe_track_recapture_across_center_switch_and_timeout(
     measured, scenario_chart
 ):
-    """场景：目标 3 m/s 向东，2.0 s 后完全丢失 6.0 s；己方 20 Hz 执行 TRACK。
+    """场景：目标 3 m/s 向东，2.0 s 后完全丢失 6.0 s；己方 50 Hz 执行 TRACK。
 
     预期：
     1. 可见期发 track_lead_point；
@@ -67,11 +67,11 @@ def test_multiframe_track_recapture_across_center_switch_and_timeout(
     scenario_chart.configure(
         headline="TRACK 重捕获：跨越 2 s 切换窗持续外推，超 5 s 超时停在前方",
         subtitle="目标 (25,0,10) 东 3 m/s，2.0 s 后丢失；"
-                 "TRACK 步长 0.225、lead=0.5 s、重捕获上限 5.0 s。",
+                 "50 Hz TRACK 步长 0.09、lead=0.5 s、重捕获上限 5.0 s。",
     )
     scenario_chart.note(
-        "参数：生产基线 v_max=4.50、TRACK 步长 0.225、lead=0.5、recapture=5.0。\n"
-        "2.00 s 丢失；2.05 s 进 L1；3.00 s 进 L2 保持 track_recapture_point；\n"
+        "参数：生产基线 v_max=4.50、50 Hz TRACK 步长 0.09、lead=0.5、recapture=5.0。\n"
+        "2.00 s 丢失；2.08 s 进 L1；3.00 s 进 L2 保持 track_recapture_point；\n"
         "4.00 s 对应中枢 VISION_EXPIRE 切换时刻；7.00 s 超重捕获上限固定锚点。"
     )
     scenario_chart.band(

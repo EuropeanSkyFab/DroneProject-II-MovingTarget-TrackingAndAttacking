@@ -53,6 +53,7 @@ def make_recovery_params():
     return PlanParams(
         max_step=1.0,
         max_step_recover=0.2,
+        n_enter=2,
         n_recover=3,
         n_recover_step=3,
         max_pred_age=0.5,

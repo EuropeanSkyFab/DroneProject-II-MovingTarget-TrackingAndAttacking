@@ -385,13 +385,13 @@ def test_non_finite_now_is_rejected(measured):
 def test_step_limit_uses_action_specific_value(measured):
     """场景：TRACK/ATTACK 配置不同的单帧位移上限。
 
-    预期：同一条从 (0,0,10) 到 (10,0,10) 的目标点，TRACK 最多走 0.225 m，
-    ATTACK 最多走 0.62 m，不受兜底 1.0 m 影响。
+    预期：同一条从 (0,0,10) 到 (10,0,10) 的目标点，50 Hz 下 TRACK 最多走 0.09 m，
+    ATTACK 最多走 0.248 m，不受兜底 1.0 m 影响。
     """
     params = PlanParams(
         max_step=1.0,
-        max_step_track=0.225,
-        max_step_attack=0.62,
+        max_step_track=0.09,
+        max_step_attack=0.248,
     )
     prev = (0.0, 0.0, 10.0)
     goal = (10.0, 0.0, 10.0)
@@ -401,8 +401,8 @@ def test_step_limit_uses_action_specific_value(measured):
 
     assert track.point is not None
     assert attack.point is not None
-    assert math.dist(track.point, prev) == pytest.approx(0.225, abs=1e-9)
-    assert math.dist(attack.point, prev) == pytest.approx(0.62, abs=1e-9)
+    assert math.dist(track.point, prev) == pytest.approx(0.09, abs=1e-9)
+    assert math.dist(attack.point, prev) == pytest.approx(0.248, abs=1e-9)
 
     measured(
         f"TRACK {math.dist(track.point, prev):.3f} m，"
@@ -413,10 +413,10 @@ def test_step_limit_uses_action_specific_value(measured):
 def test_safety_guard_allows_pass_through_within_min_distance_and_step(measured):
     """场景：ATTACK 末段穿越分支传入 enforce_step_limit=False, enforce_min_distance=False。
 
-    预期：点落在目标上（0 m < 0.5 m）且相对上一帧跳变 > 0.62 m 仍被接受，
+    预期：点落在目标上（0 m < 0.5 m）且相对上一帧跳变 > 0.248 m 仍被接受，
           同时演习区 XY/高度边界和单调时间戳继续生效。
     """
-    params = PlanParams(max_step_attack=0.62, min_distance=0.5, min_alt=3.0, max_alt=50.0)
+    params = PlanParams(max_step_attack=0.248, min_distance=0.5, min_alt=3.0, max_alt=50.0)
     res = apply_safety_guard(
         (10.0, 0.0, 1.0),
         (0.0, 0.0, 10.0),

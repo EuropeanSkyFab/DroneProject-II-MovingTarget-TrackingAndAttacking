@@ -31,15 +31,15 @@ def _invalid_target(now: float) -> TargetState:
 
 
 def test_l3_target_invalid_holds_current_ego(measured):
-    """场景：TRACK，目标速度 NaN 连续 2 帧，己方位置 (10,20,5) 持续有效。
+    """场景：TRACK，目标速度 NaN 连续 5 帧（n_enter=5），己方位置 (10,20,5) 持续有效。
 
-    预期：第 1 帧仍 NORMAL、不发点；第 2 帧进 NO_PLAN，适配层补己方当前
+    预期：前 4 帧仍 NORMAL、不发点；第 5 帧进 NO_PLAN，适配层补己方当前
     位置，reason=hold_no_plan_invalid，stamp 用当前己方时刻，仍发布。
     """
     runtime = DroneRuntime.create(PARAMS)
     results = []
-    for index in range(2):
-        now = 100.0 + 0.05 * index
+    for index in range(5):
+        now = 100.0 + 0.02 * index
         results.append(
             plan_drone(
                 runtime,
@@ -52,40 +52,40 @@ def test_l3_target_invalid_holds_current_ego(measured):
             )
         )
 
-    first, second = results
+    first, entered = results[0], results[-1]
     assert first.level == "NORMAL"
     assert first.point is None
     assert not should_publish(first)
 
-    assert second.level == "NO_PLAN"
-    assert second.reason == "hold_no_plan_invalid"
-    assert second.point == pytest.approx(OWN)
-    assert second.anomaly == "INVALID"
-    assert second.source_stamp == pytest.approx(100.05)
-    assert should_publish(second)
+    assert entered.level == "NO_PLAN"
+    assert entered.reason == "hold_no_plan_invalid"
+    assert entered.point == pytest.approx(OWN)
+    assert entered.anomaly == "INVALID"
+    assert entered.source_stamp == pytest.approx(100.08)
+    assert should_publish(entered)
 
-    data = payload("drone_1", 100.05, second)
+    data = payload("drone_1", 100.08, entered)
     assert (data["x"], data["y"], data["z"]) == pytest.approx(OWN)
-    assert data["stamp"] == pytest.approx(100.05)
-    assert data["source_stamp"] == pytest.approx(100.05)
+    assert data["stamp"] == pytest.approx(100.08)
+    assert data["source_stamp"] == pytest.approx(100.08)
 
     measured(
         f"第 1 帧 {first.level}/{first.reason} 不发点；"
-        f"第 2 帧 {second.level}/{second.reason} 发己方位置，"
+        f"第 5 帧 {entered.level}/{entered.reason} 发己方位置，"
         f"stamp={data['stamp']:.2f}"
     )
 
 
 def test_l3_ego_lost_does_not_publish_hold(measured):
-    """场景：TRACK，目标速度 NaN，己方状态同时缺失。
+    """场景：TRACK，目标速度 NaN，己方状态同时缺失（5 帧）。
 
-    预期：第 2 帧进 NO_PLAN，但己方不新鲜，适配层不发保持点；
+    预期：第 5 帧进 NO_PLAN，但己方不新鲜，适配层不发保持点；
     reason=no_plan_ego_lost，point=None。
     """
     runtime = DroneRuntime.create(PARAMS)
     result = None
-    for index in range(2):
-        now = 100.0 + 0.05 * index
+    for index in range(5):
+        now = 100.0 + 0.02 * index
         result = plan_drone(
             runtime,
             "TRACK",

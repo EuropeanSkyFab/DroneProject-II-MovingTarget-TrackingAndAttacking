@@ -191,44 +191,41 @@ def test_unknown_action_is_l3_cmd_invalid(measured):
 def test_l1_track_uses_extrapolated_target(measured):
     """场景：目标短暂丢失，仍在 t_extrap_max=1.0 内。
 
-    操作：前 5 帧正常，随后两帧目标年龄 0.7 秒。
+    操作：前 5 帧正常，随后 5 帧目标年龄 0.6..0.7 秒（n_enter=5）。
     输入：过期目标的位置已经由 P1 外推到 now。
-    预期：第 2 个过期帧进入 L1；TRACK 发外推点，不掉成 no_plan。
+    预期：第 5 个过期帧进入 L1；TRACK 发外推点，不掉成 no_plan。
     """
     params = PlanParams()
     fsm = DegradeFSM(params)
 
     for index in range(5):
-        tick(fsm, params, index * 0.05, target=make_target(index * 0.05))
+        tick(fsm, params, index * 0.02, target=make_target(index * 0.02))
 
-    first = tick(
-        fsm,
-        params,
-        0.8,
-        target=make_target(0.8, position=(10.8, 0.0, 10.0), age=0.6),
-    )
-    second = tick(
-        fsm,
-        params,
-        0.9,
-        target=make_target(0.9, position=(10.9, 0.0, 10.0), age=0.7),
-        prev_result=first,
-    )
+    prev = None
+    for index in range(5):
+        now = 0.70 + index * 0.02
+        prev = tick(
+            fsm,
+            params,
+            now,
+            target=make_target(now, position=(10.7 + index * 0.02, 0.0, 10.0), age=0.6 + index * 0.02),
+            prev_result=prev,
+        )
 
-    assert second.level == DegradeLevel.EXTRAPOLATING.value
-    assert second.anomaly == ANOMALY_STALE
-    assert second.point == pytest.approx((10.9, 0.0, 10.0))
+    assert prev is not None
+    assert prev.level == DegradeLevel.EXTRAPOLATING.value
+    assert prev.anomaly == ANOMALY_STALE
+    assert prev.point == pytest.approx((10.78, 0.0, 10.0))
 
     measured(
-        f"first.level={first.level}, second.level={second.level}, "
-        f"point={fmt_vec(second.point)}"
+        f"final.level={prev.level}, point={fmt_vec(prev.point)}"
     )
 
 
 def test_l1_attack_no_solution_never_returns_tail(measured):
     """场景：ATTACK 追不上，目标又短暂丢失。
 
-    操作：攻击速度 6，目标 8 m/s 远离；先正常 5 帧，再两帧 age=0.7。
+    操作：攻击速度 6，目标 8 m/s 远离；先正常 5 帧，再 5 帧 age=0.6..0.7（n_enter=5）。
     输入：ATTACK 几何无解。
     预期：L1 打不出拦截点时用显式保持点；不能输出尾随点 (6,0,10)。
     """
@@ -239,41 +236,36 @@ def test_l1_attack_no_solution_never_returns_tail(measured):
         tick(
             fsm,
             params,
-            index * 0.05,
+            index * 0.02,
             action="ATTACK",
             target=make_target(
-                index * 0.05, velocity=(8.0, 0.0, 0.0)
+                index * 0.02, velocity=(8.0, 0.0, 0.0)
             ),
         )
 
-    first = tick(
-        fsm,
-        params,
-        0.8,
-        action="ATTACK",
-        target=make_target(
-            0.8, velocity=(8.0, 0.0, 0.0), age=0.6
-        ),
-    )
-    second = tick(
-        fsm,
-        params,
-        0.9,
-        action="ATTACK",
-        target=make_target(
-            0.9, velocity=(8.0, 0.0, 0.0), age=0.7
-        ),
-        prev_result=first,
-    )
+    prev = None
+    for index in range(5):
+        now = 0.70 + index * 0.02
+        prev = tick(
+            fsm,
+            params,
+            now,
+            action="ATTACK",
+            target=make_target(
+                now, velocity=(8.0, 0.0, 0.0), age=0.6 + index * 0.02
+            ),
+            prev_result=prev,
+        )
 
-    assert second.level == DegradeLevel.EXTRAPOLATING.value
-    assert second.reason == "hold_fallback_attack_no_solution"
-    assert second.point == pytest.approx((0.0, 0.0, 10.0))
-    assert second.point != pytest.approx((6.0, 0.0, 10.0))
+    assert prev is not None
+    assert prev.level == DegradeLevel.EXTRAPOLATING.value
+    assert prev.reason == "hold_fallback_attack_no_solution"
+    assert prev.point == pytest.approx((0.0, 0.0, 10.0))
+    assert prev.point != pytest.approx((6.0, 0.0, 10.0))
 
     measured(
-        f"level={second.level}, reason={second.reason}, "
-        f"point={fmt_vec(second.point)}（不是尾随点）"
+        f"level={prev.level}, reason={prev.reason}, "
+        f"point={fmt_vec(prev.point)}（不是尾随点）"
     )
 
 
@@ -292,39 +284,34 @@ def test_l1_intercept_still_allows_tail_point(measured):
         tick(
             fsm,
             params,
-            index * 0.05,
+            index * 0.02,
             action="INTERCEPT",
             target=make_target(
-                index * 0.05, velocity=(8.0, 0.0, 0.0)
+                index * 0.02, velocity=(8.0, 0.0, 0.0)
             ),
         )
-    first = tick(
-        fsm,
-        params,
-        0.8,
-        action="INTERCEPT",
-        target=make_target(
-            0.8, velocity=(8.0, 0.0, 0.0), age=0.6
-        ),
-    )
-    second = tick(
-        fsm,
-        params,
-        0.9,
-        action="INTERCEPT",
-        target=make_target(
-            0.9, velocity=(8.0, 0.0, 0.0), age=0.7
-        ),
-        prev_result=first,
-    )
+    prev = None
+    for index in range(5):
+        now = 0.70 + index * 0.02
+        prev = tick(
+            fsm,
+            params,
+            now,
+            action="INTERCEPT",
+            target=make_target(
+                now, velocity=(8.0, 0.0, 0.0), age=0.6 + index * 0.02
+            ),
+            prev_result=prev,
+        )
 
-    assert second.level == DegradeLevel.EXTRAPOLATING.value
-    assert second.reason == "fallback_tail"
-    assert second.point == pytest.approx((6.0, 0.0, 10.0))
+    assert prev is not None
+    assert prev.level == DegradeLevel.EXTRAPOLATING.value
+    assert prev.reason == "fallback_tail"
+    assert prev.point == pytest.approx((6.0, 0.0, 10.0))
 
     measured(
-        f"level={second.level}, reason={second.reason}, "
-        f"point={fmt_vec(second.point)}"
+        f"level={prev.level}, reason={prev.reason}, "
+        f"point={fmt_vec(prev.point)}"
     )
 
 
@@ -406,47 +393,44 @@ def test_l2_can_hold_current_ego(measured):
 def test_l3_ego_lost_returns_explicit_no_plan(measured):
     """场景：己方状态断流。
 
-    操作：先正常 5 帧，再连续两帧 own=None。
-    输入：n_enter=2。
+    操作：先正常 5 帧，再连续 5 帧 own=None。
+    输入：n_enter=5。
     预期：level=NO_PLAN，reason=no_plan_ego_lost，point=None。
     """
     params = PlanParams()
     fsm = DegradeFSM(params)
 
     for index in range(5):
-        tick(fsm, params, index * 0.05, target=make_target(index * 0.05))
+        tick(fsm, params, index * 0.02, target=make_target(index * 0.02))
 
-    first = tick(
-        fsm,
-        params,
-        0.5,
-        own=None,
-        target=make_target(0.5),
-    )
-    second = tick(
-        fsm,
-        params,
-        0.55,
-        own=None,
-        target=make_target(0.55),
-        prev_result=first,
-    )
+    prev = None
+    for index in range(5):
+        now = 0.50 + index * 0.02
+        prev = tick(
+            fsm,
+            params,
+            now,
+            own=None,
+            target=make_target(now),
+            prev_result=prev,
+        )
 
-    assert second.level == DegradeLevel.NO_PLAN.value
-    assert second.reason == NO_PLAN_EGO_LOST
-    assert second.point is None
+    assert prev is not None
+    assert prev.level == DegradeLevel.NO_PLAN.value
+    assert prev.reason == NO_PLAN_EGO_LOST
+    assert prev.point is None
 
     measured(
-        f"level={second.level}, reason={second.reason}, "
-        f"point={second.point}"
+        f"level={prev.level}, reason={prev.reason}, "
+        f"point={prev.point}"
     )
 
 
 def test_l3_invalid_target_returns_no_plan(measured):
     """场景：目标位置是 NaN。
 
-    操作：连续两帧喂 NaN 目标。
-    输入：n_enter=2。
+    操作：连续 5 帧喂 NaN 目标。
+    输入：n_enter=5。
     预期：level=NO_PLAN，reason=no_plan_target_invalid。
     """
     params = PlanParams()
@@ -460,16 +444,18 @@ def test_l3_invalid_target_returns_no_plan(measured):
         velocity_valid=True,
     )
 
-    first = tick(fsm, params, 1.0, target=bad)
-    second = tick(fsm, params, 1.05, target=bad, prev_result=first)
+    prev = None
+    for index in range(5):
+        prev = tick(fsm, params, 1.0 + index * 0.02, target=bad, prev_result=prev)
 
-    assert second.level == DegradeLevel.NO_PLAN.value
-    assert second.reason == NO_PLAN_TARGET_INVALID
-    assert second.point is None
+    assert prev is not None
+    assert prev.level == DegradeLevel.NO_PLAN.value
+    assert prev.reason == NO_PLAN_TARGET_INVALID
+    assert prev.point is None
 
     measured(
-        f"level={second.level}, reason={second.reason}, "
-        f"point={second.point}"
+        f"level={prev.level}, reason={prev.reason}, "
+        f"point={prev.point}"
     )
 
 
