@@ -19,6 +19,7 @@ def generate_launch_description():
     camera_profile = LaunchConfiguration('camera_profile')
     qos_reliability = LaunchConfiguration('qos_reliability')
     gz_model_prefix = LaunchConfiguration('gz_model_prefix')
+    vehicle_profile = LaunchConfiguration('vehicle_profile')
 
     v2_cam_cond = IfCondition(
         PythonExpression(["'", enable_camera, "' == 'true' and '", camera_profile, "' != 'v1_legacy'"])
@@ -29,7 +30,7 @@ def generate_launch_description():
     gz_model_expr = [
         PythonExpression([
             "'", gz_model_prefix, "' if '", gz_model_prefix, "' != 'auto' else "
-            "('x500_down_cam' if '", camera_profile, "' == 'v1_legacy' else 'x500_v2_cam_test')"
+            "('x500_down_cam' if '", camera_profile, "' == 'v1_legacy' else '", vehicle_profile, "')"
         ]),
         '_0',
     ]
@@ -41,10 +42,11 @@ def generate_launch_description():
         DeclareLaunchArgument('target_ref_alt', default_value='5.5'),
         DeclareLaunchArgument('use_vel_feedforward', default_value='true'),
         DeclareLaunchArgument('use_acc_feedforward', default_value='true'),
-        DeclareLaunchArgument('control_hz', default_value='50.0'),
+        DeclareLaunchArgument('control_hz', default_value='100.0'),
         DeclareLaunchArgument('camera_profile', default_value='v2_tri_cam'),
         DeclareLaunchArgument('qos_reliability', default_value='best_effort'),
         DeclareLaunchArgument('gz_model_prefix', default_value='auto'),
+        DeclareLaunchArgument('vehicle_profile', default_value='blackbird'),
         Node(
             package='flight_ctrl_pkg',
             executable='px4_bridge_node',
@@ -56,7 +58,10 @@ def generate_launch_description():
                 'target_system_id': 1,
                 'offset_x': 0.0,
                 'offset_y': 0.0,
-                'control_hz': control_hz,
+                'control_hz': ParameterValue(control_hz, value_type=float),
+                'vehicle_profile': vehicle_profile,
+                'gz_world': 'moving_target_arena',
+                'gz_model': gz_model_expr,
                 'enable_gimbal_cmd': enable_gimbal,
                 'min_track_alt': ParameterValue(min_track_alt, value_type=float),
                 'target_ref_alt': target_ref_alt,

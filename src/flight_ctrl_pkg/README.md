@@ -1,62 +1,67 @@
-# `flight_ctrl_pkg` — 课题二多旋翼飞控桥接与多机协同功能包
+# `flight_ctrl_pkg` — 课题二高速尾座飞控桥接与多机协同功能包
 
-本功能包实现“课题二：移动目标跟踪与攻击”的飞控子系统。全部源码封装在 `src/flight_ctrl_pkg/` 目录内，通过标准 ROS 2 话题与中枢模块（`center_node_pkg`）和视觉模块（`vision_pkg`）交互，双方对接时无需改动彼此的源码。
+本功能包负责“课题二：移动目标跟踪与攻击”的飞控子系统，源码全部位于 `src/flight_ctrl_pkg/` 内，通过标准 ROS 2 话题与中枢模块（`center_node_pkg`）及视觉模块（`vision_pkg`）对接，保持既定话题名称与消息结构兼容。功能包默认启用高速尾座机型配置 `blackbird`（支持垂直起降、100 Hz 连续气动逆解姿态控制与 200 m/s 末端高速冲击），同时向下兼容第一阶段 `x500_v2_cam_test` 与 `x500_down_cam` 四旋翼构型。
 
 ---
 
 ## 一、核心功能
 
-1. **50 Hz uXRCE-DDS 控制桥接**：
-   - 直接订阅并发布 PX4 原生 DDS 话题，绕开 MAVROS 协议栈的转发环节，保持高频率的姿态与位置指令下发。
-2. **位置期望与速度、加速度前馈控制**：
-   - 通过 `OffboardControlMode` 同时下发三维位置期望以及速度、加速度前馈，配合三档速度限制与末端减速阻尼，兼顾日常平稳跟踪和高速拦截响应。
-3. **世界坐标系换算与停机坪偏移补偿**：
-   - 负责全局 ENU（东-北-天）与 PX4 局部 NED（北-东-地）之间的实时互转。三机协同默认按停机坪 `H1(0, 0)`、`H2(0, 3)`、`H3(0, 6)`（单位：m）计算每架飞机的位置偏移（`offset_x`、`offset_y`），也支持在启动时通过参数重新指定。
-4. **控制 PX4 原生三轴稳像云台**：
-   - 使用 MAVLink Gimbal Manager v2 协议自动完成云台握手并取得控制权，同时配合机载前斜 35° 导航相机和三轴稳像光电吊舱完成目标观测。
-5. **低延迟相机图像转发（`camera_relay_node`）**：
-   - 通过 `gz.transport13` 接收 Gazebo 图像流并直接封装为 ROS 2 图像与相机内参消息发布。
-6. **起飞前安全检查与失联保护**：
-   - 起飞前先检查 EKF2 姿态与航向是否收敛，并提前持续发送静止设定点指令以激活 Offboard 模式。升空后如果中枢心跳超时，或桥接进程意外退出，飞控会自动切换到 PX4 原生返航模式（`NAV_RETURN_TO_LAUNCH`，对应参数 `COM_OBL_RC_ACT=3`）。
+1. **100 Hz PX4 uXRCE-DDS 控制桥接**：
+   - 直接订阅与发布 PX4 原生 DDS 话题，绕开 MAVROS 协议转发，默认以 `100.0 Hz` 下发控制指令。
+2. **连续悬停至 200 m/s 气动逆解姿态控制（`blackbird` 构型）**：
+   - 针对 `+X` 前拉尾座构型（控制器建模质量 `3.0 kg`、最大总推力 `117.72 N`、翼面积 `0.08 m²`），`coord_utils.compute_blackbird_so3_command()` 统一解算全包线期望姿态与推力，涵盖低速矢量悬停、协调大坡度转弯、诱导阻力泄能盘旋、滚转过渡升力限制、路径曲率迎角前馈及抬头气动制动；随后由 `px4_bridge_node` 周期发布 `OffboardControlMode(attitude=True)` 与 `VehicleAttitudeSetpoint`。
+   - 启用 `blackbird` 构型后，当相对起飞高度达到 `aero_takeoff_handoff_alt_m = 1.5 m` 或三维合速度达到 `3.0 m/s` 时，节点自动切入连续气动逆解控制，由垂直爬升过渡至水平高速巡飞。
+   - **PX4 参数上限补丁说明**：使用 `blackbird` 构型开展 `200 m/s` 飞行仿真前，需先合入 `scripts/px4_stage2_limits.patch` 放宽 PX4 `mc_pos_control` 的参数 `@max` 上限并重新编译 PX4 SITL，使 `px4-blackbird.params` 中的低速及返航限幅参数（如 `MPC_XY_VEL_MAX = 30.0 m/s`、`MPC_ACC_HOR_MAX = 20.0 m/s²`、`MPC_Z_VEL_MAX_DN = 5.0 m/s`）能够正常加载；同时配合 `EKF2_VEL_LIM = 300.0 m/s`，避免 EKF2 截断高速速度估计。
+3. **三档速度限制与常规低空高度控制分工**：
+   - `px4_bridge_node` 在 `100.0 Hz` 控制循环中，将按 `20.0 Hz` 基准定义的参考步长参数（`max_step_*`，单位：m）换算为速度上限，从而把档位划分为常规档 `30.0 m/s`、拦截档 `100.0 m/s` 与攻击档 `200.0 m/s`。
+   - `TRACK` 与 `HOVER` 模式下默认关闭桥接侧最低高度限制（`min_track_alt = 0.0`），低空防撞高度保护统一由中枢模块负责。
+4. **机身坐标转换与三轴云台逆运动学**：
+   - 实时完成全局 ENU 与 PX4 局部 NED 互转，并在 `/{drone_id}/state` 中将 PX4 尾座悬停参考姿态通过 `quat_px4_hover_to_fuselage_flu_enu()` 转换为平飞前端朝前的机身 FLU 姿态。
+   - 三机默认按照全局 ENU 水平坐标 `H1(0, 0)`、`H2(0, 3)`、`H3(0, 6)`（单位：m）补偿各自停机坪世界坐标偏移。
+   - `blackbird` 构型通过 `coord_utils.compute_blackbird_gimbal_joints()` 将全局 ENU 视线期望反解为 Gazebo 三轴云台关节角，再由 Gazebo 关节位置控制器直接驱动，并关闭 PX4 原生 `MNT` 舵机覆盖；第一阶段 `x500` 构型仍保留 MAVLink Gimbal Manager v2 接管。
+5. **三路高帧率图像转发（`camera_relay_node`）与大场地 PX4 硬件地理围栏**：
+   - 默认 `v2_tri_cam` 配置通过 `gz.transport13` 直接订阅并转发前后双目鱼眼相机（`omni_0`、`omni_1`，`480×480` 等距投影）及三轴云台高清窄视场相机（`camera_high`，`1280×720`）；通过参数 `camera_profile:=v1_legacy` 可切换回第一阶段相机话题。
+   - `moving_target_arena.sdf` 场地地面尺寸扩展至 `2000 × 2000 m`，对应 `px4-blackbird.params` 中的水平地理围栏上限 `GF_MAX_HOR_DIST = 1500.0 m` 与垂直上限 `GF_MAX_VER_DIST = 75.0 m`（第一阶段 `px4-rc.params` 中垂直上限为 `70.0 m`）。
+6. **分档心跳失联保护与先减速后返航切换**：
+   - 常规飞行心跳超时默认 `heartbeat_timeout = 1.5 s`；当三维合速度不低于 `high_speed_threshold_mps = 100.0 m/s` 时，心跳超时收紧至 `high_speed_heartbeat_timeout = 0.5 s`。
+   - 如果在高速平飞时直接切入 PX4 原生位置返航模式，原生控制器会限制最大倾角并将机头拉平，剩余高速动能容易迅速转化为剧烈爬升。为此，`blackbird` 构型在三维合速度高于 `failsafe_decel_handoff_speed_mps = 18.0 m/s` 时触发失联后，桥接节点会先进入 `FAILSAFE_DECEL` 阶段执行大坡度盘旋泄能与抬头气动制动。待合速度降至 `18.0 m/s` 以下（或减速阶段超时 `25.0 s`）后，再移交 PX4 原生 `NAV_RETURN_TO_LAUNCH` 完成返航着陆。
 
 ---
 
 ## 二、标准接口与速度控制档位
 
-飞控模块与中枢、视觉节点通过以下 ROS 2 话题通信：
-
 ### 1. 订阅话题（输入接口）
 
 | 话题名称 | 消息类型 | 期望频率 | 功能说明 |
 | :--- | :--- | :--- | :--- |
-| `/{drone_id}/fmu/in/trajectory_setpoint` | `geometry_msgs/msg/PoseStamped` | 10 ~ 50 Hz | **期望目标点（全局 ENU）**：输入三维坐标 `(x, y, z)`（单位：m）；当期望高度 `z < 0.3 m` 时触发水平刹车并切入自动降落。 |
-| `/{drone_id}/action` | `std_msgs/msg/String` | 10 Hz | **机动模式指令**：仅接受 7 个全大写合法枚举（`TAKEOFF`、`HOVER`、`RETURN`、`TRACK`、`INTERCEPT`、`ATTACK`、`PATROL`）；收到未定义或大小写不符的字符串时输出告警并保持原有动作档位。 |
-| `/{drone_id}/heartbeat` | `std_msgs/msg/Empty` | 10 Hz | **中枢心跳信号**：连续超过 `heartbeat_timeout`（默认 `1.5 s`）未收到心跳时，在地面阶段会安全退回待命，在空中则会交给 PX4 执行自动返航与降落。 |
-| `/{drone_id}/fmu/in/gimbal_setpoint` | `geometry_msgs/msg/Vector3` | 10 Hz | **云台指向期望**：`x` 为俯仰角（弧度，向下为负），`y` 为偏航角（弧度）。 |
+| `/{drone_id}/fmu/in/trajectory_setpoint` | `geometry_msgs/msg/PoseStamped` | 10 ~ 100 Hz | **期望目标点（全局 ENU）**：输入三维位置 `(x, y, z)`（单位：m）。空中阶段收到低于 `0.3 m` 的期望高度时，节点先执行水平制动再切入自动垂直着陆与触地停桨。回调会直接丢弃非有限数值；当相邻期望点跳变达到 `40.0 m` 时，位置目标照常更新，但目标速度前馈估计会重置为零（该前馈水平速度上限为 `220.0 m/s`，垂直速度上限为 `35.0 m/s`）。 |
+| `/{drone_id}/action` | `std_msgs/msg/String` | 10 Hz | **机动模式指令**：仅接受 7 个全大写字符串（`TAKEOFF`、`HOVER`、`RETURN`、`TRACK`、`INTERCEPT`、`ATTACK`、`PATROL`）；收到未定义枚举或小写字符串时输出告警并保持原动作。 |
+| `/{drone_id}/heartbeat` | `std_msgs/msg/Empty` | 10 Hz | **中枢心跳信号**：收到首帧心跳后开启看门狗。地面预流阶段断联则中止起飞退回待命；升空后若超时（三维合速度低于 `100.0 m/s` 时为 `1.5 s`，不低于 `100.0 m/s` 时收紧至 `0.5 s`）则触发分级保护。 |
+| `/{drone_id}/fmu/in/gimbal_setpoint` | `vision_pkg_interfaces/msg/GimbalSetpoint` | 10 Hz | **云台指向期望**：输入全局 ENU 视线方位角 `azimuth` 与仰角 `elevation`（单位：rad）并阻断非有限数值。第一阶段 `x500` 构型在天顶、天底奇异处冻结偏航，并将俯仰限幅在 `gimbal_min_pitch_deg = -52.0°` 至 `gimbal_max_pitch_deg = 15.0°` 之间经 MAVLink 驱动；第二阶段 `blackbird` 构型将仰角限幅在 `±(π/2 - 1e-3) rad` 内，按关节物理行程（俯仰 `-2.50 ~ 1.05 rad`）直接解算 Gazebo 舵机转角。 |
 
 ### 2. 发布话题（输出接口）
 
-| 话题名称 | 消息类型 | 发布频率 | 功能说明 |
+| 话题名称 | 消息类型 | 典型配置 | 功能说明 |
 | :--- | :--- | :--- | :--- |
-| `/{drone_id}/state` | `nav_msgs/msg/Odometry` | 20 Hz | **无人机实时状态**：位置与姿态映射回全局 ENU 世界坐标（自动补回停机坪偏移），并输出线速度与角速度。 |
-| `/{drone_id}/camera/image_raw` | `sensor_msgs/msg/Image` | 25 Hz | **斜向下 35° 的导航相机**：输出 `640×480` 彩色图像，供视觉节点检测地面与低空目标。 |
-| `/{drone_id}/camera/camera_info` | `sensor_msgs/msg/CameraInfo` | 25 Hz | 输出前斜相机的内参矩阵；视觉节点拿到这些参数后，结合相机的安装角度与高度信息，就能把像素坐标换算到世界坐标里。 |
-| `/{drone_id}/gimbal_cam/image_raw` | `sensor_msgs/msg/Image` | 25 Hz | **三轴稳像光电吊舱**：输出 `800×450` 窄视场高清画面，供末端精细跟踪使用。 |
-| `/{drone_id}/gimbal_cam/camera_info` | `sensor_msgs/msg/CameraInfo` | 25 Hz | 输出光电吊舱的相机内参矩阵。 |
-| `/{drone_id}/fmu/out/battery_raw` | `sensor_msgs/msg/BatteryState` | 10 Hz | 发布 6S 电池的电压、电流与剩余电量。 |
-| `/{drone_id}/fmu/out/fc_status` | `diagnostic_msgs/msg/DiagnosticStatus` | 10 Hz | 发布飞控健康状态信息，包括当前导航模式、是否解锁、EKF 是否收敛以及是否触发地理围栏。 |
+| `/{drone_id}/state` | `nav_msgs/msg/Odometry` | 随 PX4 透传（典型 `50 ~ 100 Hz`） | **无人机实时状态**：输出全局 ENU 位置、机体 FLU 姿态四元数、线速度与角速度（`blackbird` 构型转换为机头朝 `+X` 的平飞语义 FLU）；可按停机坪初始偏移补偿世界坐标。 |
+| `/{drone_id}/omni_0/image_raw` 与 `camera_info` | `sensor_msgs/msg/Image` / `CameraInfo` | `480×480`，`10 Hz`（仿真时间） | **前向全向鱼眼相机**（`v2_tri_cam` 默认启用，朝向机头 `+X`）：等距投影，`horizontal_fov = π rad`，`best_effort` QoS，`frame_id` 为 `{drone_id}_omni_0_optical_link`。 |
+| `/{drone_id}/omni_1/image_raw` 与 `camera_info` | `sensor_msgs/msg/Image` / `CameraInfo` | `480×480`，`10 Hz`（仿真时间） | **后向全向鱼眼相机**（`v2_tri_cam` 默认启用，朝向机尾 `-X`）：等距投影，`horizontal_fov = π rad`，`best_effort` QoS，`frame_id` 为 `{drone_id}_omni_1_optical_link`。 |
+| `/{drone_id}/camera_high/image_raw` 与 `camera_info` | `sensor_msgs/msg/Image` / `CameraInfo` | `1280×720`，`15 Hz`（仿真时间） | **三轴云台高清窄视场相机**（`v2_tri_cam` 默认启用，随三轴云台转动）：针孔模型 `plumb_bob`，`horizontal_fov = 0.82 rad`，`best_effort` QoS，`frame_id` 为 `{drone_id}_camera_high_optical_link`。 |
+| `/{drone_id}/camera/image_raw`、`/{drone_id}/gimbal_cam/image_raw` 及各自 `camera_info` | `sensor_msgs/msg/Image` / `CameraInfo` | `640×480`（前斜下视）/ `800×450`（云台），`25 Hz`（仿真时间） | **第一阶段兼容视觉话题**：设置 `camera_profile:=v1_legacy` 时启用前斜下视相机；三机模式下另需设置 `enable_gimbal_cam_relay:=true` 方可同时转发云台相机。 |
+| `/{drone_id}/fmu/out/battery_raw` | `sensor_msgs/msg/BatteryState` | 随 PX4 透传 | 电池电压、电流与剩余电量比（`remaining` 范围 `0.0 ~ 1.0`）。 |
+| `/{drone_id}/fmu/out/fc_status` | `diagnostic_msgs/msg/DiagnosticStatus` | `2 Hz`（`0.5 s` 节流） | 飞控状态摘要，消息 `name` 字段形如 `PX4 Bridge ({phase}/{action})`，附带 `nav_state`、`arming_state`、`ekf_aligned`、`geofence_breached`、`gimbal_configured`、`acc_ff` 与 `heartbeat_age_ms` 共 7 个键值。 |
 
-### 3. 三档速度与控制参数对照表
+> 说明：`omni_0`、`omni_1` 与 `camera_high` 的 `10 Hz / 15 Hz` 均为 Gazebo 仿真时间帧率（多机降速渲染时墙钟帧率按实时倍速等比降低）；`camera_relay_node` 输出时间戳已对齐系统墙钟并保留仿真帧间间隔。
 
-`px4_bridge_node` 在 `50 Hz` 控制循环中仍按 `20.0 Hz` 的基准来换算单周期推进步长（`max_step_tick = max_step_* * 20.0 / control_hz`），并根据收到的动作指令切换以下三档参数：
+### 3. 三档速度控制参数对照表（第二阶段默认值）
 
-| 控制档位 | 适用动作指令 | 20 Hz 参考步长 (`max_step_*`) | 水平速度上限 | 比例增益 `gain_p` | 最大拉距上限（虚拟目标点超前机体的最大距离） | 末端死区 | 垂直速度上限（上升 / 下降） | 前馈加速度上限（水平 / 垂直） |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **常规非交战档** | `TAKEOFF`、`HOVER`、`RETURN`、`TRACK`、`PATROL` | `0.225 m` | **`4.5 m/s`** | `0.40` | `0.9 m` | `0.22 m` | `3.0 / 2.5 m/s` | `5.0 / 3.5 m/s²` |
-| **快速拦截档** | `INTERCEPT` | `0.380 m` | **`7.6 m/s`** | `1.80` | `2.4 m` | `0.12 m` | `3.8 / 4.0 m/s` | `8.0 / 4.5 m/s²` |
-| **末端攻击档** | `ATTACK` | `0.620 m` | **`12.4 m/s`** | `3.20` | `3.8 m` | `0.06 m` | `4.5 / 5.5 m/s` | `10.0 / 5.5 m/s²` |
+| 控制档位 | 适用动作指令 | 20 Hz 参考步长 (`max_step_*`) | 目标速度上限 (`blackbird`) | 失联保护机制 |
+| :--- | :--- | :--- | :--- | :--- |
+| **常规非交战档** | `TAKEOFF`、`HOVER`、`RETURN`、`TRACK`、`PATROL` | `1.5 m`（`max_step_default`） | **`30.0 m/s`** | 心跳超时阈值 `1.5 s`；`blackbird` 构型在三维合速度低于 `18.0 m/s` 时直接切 PX4 自主返航，高于 `18.0 m/s` 时先气动减速至 `18.0 m/s` 以下再返航 |
+| **快速拦截档** | `INTERCEPT` | `5.0 m`（`max_step_intercept`） | **`100.0 m/s`** | 合速度不低于 `100.0 m/s` 时超时为 `0.5 s`，低于 `100.0 m/s` 时为 `1.5 s`；合速度大于 `18.0 m/s` 时先气动泄能至 `18.0 m/s` 以下再返航 |
+| **末端攻击档** | `ATTACK` | `10.0 m`（`max_step_attack`） | **`200.0 m/s`** | 合速度不低于 `100.0 m/s` 时超时为 `0.5 s`，低于 `100.0 m/s` 时为 `1.5 s`；合速度大于 `18.0 m/s` 时先气动泄能至 `18.0 m/s` 以下再返航 |
 
-> 说明：在 `scripts/px4-rc.params` 中，PX4 固件层还设置了 `MPC_XY_VEL_MAX = 14.0`、`MPC_XY_CRUISE = 6.5`、`MPC_ACC_HOR = 8.0`、`MPC_ACC_HOR_MAX = 10.5`、`MPC_TILTMAX_AIR = 55.0` 和 `MPC_YAWRAUTO_MAX = 180.0`，用来限制 PX4 飞控底层的最大水平速度、加速度、机身倾角和偏航角速度。
+> 注：将 `vehicle_profile:=x500` 与 `camera_profile:=v1_legacy`（或 `gz_model_prefix:=x500_v2_cam_test`）配合使用可切回第一阶段多旋翼位置控制链路与对应相机模型；由于当前 launch 文件未声明 `max_step_*` 启动参数，若需恢复 `4.5 / 7.6 / 12.4 m/s` 第一阶段速度档位，需通过节点 YAML 参数文件，或使用 `ros2 run flight_ctrl_pkg px4_bridge_node --ros-args` 配合 `-p` 参数依次传入 `max_step_default:=0.225`、`max_step_intercept:=0.38`、`max_step_attack:=0.62` 与 `control_hz:=50.0`。
 
 ---
 
@@ -65,180 +70,150 @@
 ```text
 flight_ctrl_pkg/
 ├── package.xml                          # 包元信息与依赖声明 (v0.2.2)
-├── setup.py                             # 安装脚本（包含 scripts 下的 .sh、.params 和 .mavlink）
+├── setup.py                             # 安装脚本（包含 launch、sim 资源、scripts 脚本与参数文件）
 ├── setup.cfg
-├── README.md                            # 功能包说明与实测基准文档
+├── README.md                            # 功能包说明与实测报告文档
 ├── flight_ctrl_pkg/
 │   ├── __init__.py
-│   ├── px4_bridge_node.py               # 50Hz 飞控桥接、动作白名单、常规档水平限幅、云台接管与心跳保护
-│   ├── camera_relay_node.py             # 把 Gazebo 相机图像转发为 ROS 2 话题
-│   ├── dynamics_calibrator.py           # 动力学阶跃响应标定节点（支持三档测速与 PX4 ax/ay 采样）
-│   └── coord_utils.py                   # 坐标变换、偏航控制、前馈及常规档水平调节器与多版本话题适配工具
+│   ├── px4_bridge_node.py               # 100Hz uXRCE-DDS 桥接、blackbird SO(3) 执行器、分段失联与云台控制
+│   ├── camera_relay_node.py             # 基于 gz.transport13 的三路与兼容两路图像实时转发节点
+│   ├── dynamics_calibrator.py           # 动力学阶跃响应标定与 PX4 参数对照工具
+│   └── coord_utils.py                   # 坐标与四元数变换、200 m/s 气动逆解、云台逆运动学与常规水平调节器
 ├── launch/
-│   ├── flight_ctrl_single.launch.py     # 单机桥接与双路相机启动文件
-│   ├── flight_ctrl_swarm.launch.py      # 三机协同启动文件（默认 offset_y 为 0.0 m、3.0 m 和 6.0 m）
-│   └── dynamics_calibrator.launch.py    # 动力学标定启动文件（默认边长 step_dist 为 45.0 m）
+│   ├── flight_ctrl_single.launch.py     # 单机启动文件（默认 vehicle_profile:=blackbird，camera_profile:=v2_tri_cam）
+│   ├── flight_ctrl_swarm.launch.py      # 三机启动文件（默认 H1(0,0)、H2(0,3)、H3(0,6) 与 9 路相机中继）
+│   └── dynamics_calibrator.launch.py    # 动力学阶跃标定启动文件
 ├── scripts/
-│   ├── env.sh                           # 激活 ROS 2 与 PX4 路径（优先加载 px4_ros2 Conda 环境）
-│   ├── px4-rc.mavlink                   # PX4 v1.17+ 启动后置钩子（确保 NAV_DLL_ACT=0 与调优参数生效）
-│   ├── px4-rc.params                    # PX4 安全与动力学参数配置表
-│   └── start_px4_swarm.sh               # 启动 Gazebo + MicroXRCEAgent + PX4 SITL（三机出生点 0/3/6 m）
+│   ├── env.sh                           # 自动激活 px4_ros2 Conda 环境、px4_msgs 与工作空间
+│   ├── px4-blackbird.params             # blackbird 尾座物理构型 PX4 参数集（含 300 m/s EKF 上限与 14S 电池）
+│   ├── px4_stage2_limits.patch          # PX4 v1.17 位置控制器参数上限扩展补丁（支持 250 m/s 与 100 m/s²）
+│   ├── px4-rc.params                    # 第一阶段 x500 默认 PX4 参数集
+│   ├── px4-rc.mavlink                   # PX4 启动后置参数钩子
+│   └── start_px4_swarm.sh               # 启动 MicroXRCEAgent、Gazebo（支持按编号绑定渲染 GPU）与 PX4 SITL
 ├── sim/
-│   ├── worlds/
-│   │   └── moving_target_arena.sdf      # 试飞场地世界模型（停机坪位于 (0,0)、(0,3) 和 (0,6) m）
+│   ├── worlds/moving_target_arena.sdf   # 2000×2000 m 试验场与静态斜向背景风场 (0.8, -0.4, 0.0) m/s
+│   ├── config/gz_bridge_swarm.yaml      # Gazebo-ROS 桥接参考配置
 │   └── models/
-│       ├── x500_down_cam/               # 挂载前斜相机与三轴稳像云台的四旋翼模型
+│       ├── blackbird/                   # blackbird 尾座物理模型、升阻力插件参数、三维网格与三相机传感器
+│       ├── x500_v2_cam_test/            # 挂载三路新视觉传感器的四旋翼验证机型
+│       ├── x500_down_cam/               # 第一阶段前斜相机四旋翼机型
 │       ├── red_target_uav/              # 红色靶机模型
-│       └── arena_assets/                # 场地与停机坪纹理资源
+│       └── arena_assets/                # 场地纹理资源
 └── test/
-    ├── test_coord_utils.py              # 坐标转换、前馈控制与 4.5 m/s 常规档限幅单元测试
-    ├── test_camera_relay.py             # 相机时间基准对齐单元测试
-    ├── test_px4_bridge_failsafe.py      # 失联返航、地面中断、三档速度、动作校验与高度参数单测
-    └── test_dynamics_calibrator.py      # 标定节点稳态均值、矢量加速度与参数解析单元测试
+    ├── test_coord_utils.py              # 气动逆解、滚转升力抑制、安全抬头拉起与坐标系转换单元测试
+    ├── test_camera_relay.py             # 相机时间戳校准、QoS 与等距内参覆写单元测试
+    ├── test_px4_bridge_failsafe.py      # 三档速度、分段超时先减速再返航、动作校验与最低跟踪高度单元测试
+    └── test_dynamics_calibrator.py      # 标定采样均值与矢量加速度单元测试
 ```
 
 ---
 
-## 四、编译与运行步骤
+## 四、编译、PX4 补丁与启动方式
 
-请在 ROS 2 工作空间的根目录下运行下列命令：
+### 1. PX4 固件参数上限补丁（仅需部署一次）
 
-### 1. 编译功能包
+在编译第二阶段高速 PX4 SITL 前，需将 `scripts/px4_stage2_limits.patch` 合入 `PX4-Autopilot` 仓库并重新构建：
+
+```bash
+cd "$PX4_AUTOPILOT_DIR"
+git apply /home/hkw/flying/ros2_ws_patrol/src/flight_ctrl_pkg/scripts/px4_stage2_limits.patch
+make px4_sitl_default
+```
+
+### 2. 编译功能包与运行单元测试
 
 ```bash
 source ./src/flight_ctrl_pkg/scripts/env.sh
 colcon build --packages-select flight_ctrl_pkg
 source ./install/setup.bash
+
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -v src/flight_ctrl_pkg/test
 ```
 
-### 2. 运行全部单元测试
+### 3. 单机启动（可选指定渲染 GPU）
+
+通过环境变量 `CUDA_VISIBLE_DEVICES` 与 `GZ_GPU_ID` 可指定 Gazebo 无头传感器渲染所绑定的显卡：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 colcon test --packages-select flight_ctrl_pkg --event-handlers console_direct+
-colcon test-result --verbose
-# 预期结果：共运行 29 项测试，全部通过，无错误或跳过
+# 终端 1：启动单机无头 Gazebo 与 blackbird PX4 SITL，使用 2 号 GPU 渲染图像传感器
+CUDA_VISIBLE_DEVICES=2 GZ_GPU_ID=2 ./src/flight_ctrl_pkg/scripts/start_px4_swarm.sh 1 1 0 blackbird
+
+# 终端 2：启动单机 100 Hz 飞控桥接与三路相机中继
+source ./src/flight_ctrl_pkg/scripts/env.sh
+ros2 launch flight_ctrl_pkg flight_ctrl_single.launch.py vehicle_profile:=blackbird gz_model:=blackbird_0
 ```
 
-### 3. 单机仿真与动力学标定
+### 4. 三机集群启动（2000 m 场地 + 9 路并发相机）
 
 ```bash
-# 终端 1：启动单机无头 PX4 软件在环仿真（SITL）+ Gazebo + MicroXRCEAgent
-./src/flight_ctrl_pkg/scripts/start_px4_swarm.sh 1 1 1
+# 终端 1：生成 3 架 blackbird 并启动对应 PX4 实例（默认停机坪 y = 0, 3, 6 m）
+CUDA_VISIBLE_DEVICES=2 GZ_GPU_ID=2 ./src/flight_ctrl_pkg/scripts/start_px4_swarm.sh 3 1 0 blackbird
 
-# 终端 2：启动单机飞控桥接
+# 终端 2：启动三机飞控桥接与 9 路图像转发节点
 source ./src/flight_ctrl_pkg/scripts/env.sh
-ros2 launch flight_ctrl_pkg flight_ctrl_single.launch.py
-
-# 终端 3：运行动力学三档阶跃实测（默认矩形边长为 45.0 m）
-source ./src/flight_ctrl_pkg/scripts/env.sh
-ros2 launch flight_ctrl_pkg dynamics_calibrator.launch.py step_dist:=45.0
-```
-
-### 4. 三机协同仿真启动
-
-```bash
-# 终端 1：在 (0,0)、(0,3) 和 (0,6) m 停机坪生成 3 架无人机并启动 PX4 SITL
-./src/flight_ctrl_pkg/scripts/start_px4_swarm.sh 3 1 1
-
-# 终端 2：启动三机飞控桥接与图像转发（默认 offset_y 为 0.0 m、3.0 m 和 6.0 m）
-source ./src/flight_ctrl_pkg/scripts/env.sh
-ros2 launch flight_ctrl_pkg flight_ctrl_swarm.launch.py
-
-# 如果需要临时兼容 2 m 间距的停机坪，可以通过下面两个参数覆盖：
-# POSE_STEP=2 ./src/flight_ctrl_pkg/scripts/start_px4_swarm.sh 3 1 1
-# ros2 launch flight_ctrl_pkg flight_ctrl_swarm.launch.py offset_y_drone_2:=2.0 offset_y_drone_3:=4.0
+ros2 launch flight_ctrl_pkg flight_ctrl_swarm.launch.py vehicle_profile:=blackbird
 ```
 
 ---
 
-## 五、机型动力学与停机坪实测基准（`PX4 v1.17.0` 软件在环仿真）
+## 五、第二阶段 `blackbird` 与 `200 m/s` GPU 2 实测结果
 
-下面所有数值均在独立启动的 **PX4 `v1.17.0` + Gazebo Harmonic `8.6.0`** 仿真环境中配合 `px4-rc.params` 实测得到。
+以下所有结果均于 `2026-12-26` 在服务器 `PX4 v1.17.0`（含 `px4_stage2_limits.patch`）+ `Gazebo Harmonic 8.6.0`（绑定 2 号 GPU `NVIDIA GeForce RTX 3090`，无头硬件加速渲染）+ `px4_bridge_node` 完整联合仿真中测得。
 
-### 1. 运行时 PX4 参数核查结果（通过 `px4-param show` 读取）
+### 1. 单元测试统计
 
-| PX4 参数名 | 运行时读取到的值 | 作用说明 |
+- 运行命令：`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -v src/flight_ctrl_pkg/test`。
+- 实测结果：全部 `38` 项单元测试在 `1.18 s` 内执行完毕并通过，没有失败或跳过的用例，仅包含两项来自第三方库 `lark` 的模块弃用警告。测试用例覆盖坐标转换、`compute_blackbird_so3_command()` 气动逆解、入弯垂直升力抑制、高空超 `90°` 滚转压升与直飞负迎角稳态压头、分段心跳先减速再返航切换以及相机时间基准校准。
+
+### 2. 单机全任务剖面与高速失联端到端实测
+
+单机全流程按先后顺序连续执行：起飞至约 `25 m` → `TRACK` 向西巡航 → `INTERCEPT` 加速至 `100 m/s` → `HOVER` 盘旋减速至低速 → `ATTACK` 向东 `200 m/s` 全速冲刺 → `RETURN` 高速大机动泄能返航至原点 → 垂直着陆停桨；随后在地面自动重新解锁起飞，加速至 `122.9 m/s` 后主动切断全部中枢心跳与设定点输入。
+
+| 验证阶段 | 实测关键指标与行为说明 |
+| :--- | :--- |
+| **`TAKEOFF`** | 起飞准备与解锁正常完成，进入 Offboard 后 `10.0 s` 墙钟时间内平稳爬升至 `z = 26.3 m`（合速度降至 `2.0 m/s`）。 |
+| **`TRACK`（`30 m/s` 档）** | 稳定加速并维持在 `26.4 ~ 29.9 m/s` 区间巡飞，高度保持在 `20.0 ~ 28.5 m`。 |
+| **`INTERCEPT`（`100 m/s` 档）** | 连续平飞加速至峰值 `100.0 m/s`，高度维持在 `19.6 ~ 20.8 m`，未出现高度跳变。 |
+| **`HOVER`（高速盘旋制动）** | 从 `98.0 m/s` 倾转至大坡度执行怠速油门（最小油门 `0.02`，约 `2.35 N`）诱导阻力泄能盘旋，降至 `50.0 m/s` 后自动抬头拉起减速，速度于进入该阶段后的墙钟第 `16.0 s` 与 `17.0 s` 降至 `23.9 m/s` 与 `24.4 m/s`，随后以 `28.2 m/s` 切入下一阶段。 |
+| **`ATTACK`（`200 m/s` 档）** | 从全局 ENU 坐标 `x = -629.9 m` 处向东冲刺，实际达到最高合速度 **`199.95 m/s`**；全程高度维持在 **`18.5 ~ 25.9 m`** 之间，水平航向平稳，未触发地理围栏。 |
+| **`RETURN`（`200 -> 0 m/s` 全自主返航）** | 在 `x = +363.8 m` 处以 `200.0 m/s` 切入返航，先执行协调大坡度盘旋减速，并在合速度低于 `50 m/s` 后切换至直立抬头气动减速与平飞回归。历时 `62.1 s` 墙钟时间到达原点上方水平偏差 **`1.6 m`** 处（高度 `20.0 m`、合速度 `5.9 m/s`），全程未触发地理围栏越界；随后执行垂直着陆，`LAND` 阶段耗时 `24.53 s` 墙钟时间完成停桨并回到 `GROUND/RETURN` 状态。 |
+| **三路相机实时并发流** | 飞行至着陆期间实收帧数为：`omni_0` 共 **`1057`** 帧（`480×480`），`omni_1` 共 **`1054`** 帧（`480×480`），`camera_high` 共 **`1563`** 帧（`1280×720`）。 |
+| **高速失联分段保护** | 重新解锁起飞并加速至 **`122.9 m/s`** 后切断全部心跳输入。桥接节点在断联后 **`0.564 s`**（墙钟时间，此时惯性合速度升至 `132.9 m/s`）进入 `FAILSAFE_DECEL` 阶段执行独立气动盘旋泄能；于断联后第 **`21.314 s`**（墙钟时间，处于减速阶段时长 `20.750 s`）降至 **`16.9 m/s`** 后移交 PX4 `FAILSAFE_RTL`，最终在断联后 **`116.87 s`**（墙钟时间）垂直触地停桨（全局 ENU 位置 `(0.8, 0.5, 0.0) m`）。 |
+
+### 3. 三机 `blackbird` 集群与 9 路相机 GPU 2 并发实测
+
+三架 `blackbird` 分别部署于全局 ENU 坐标 `H1(0, 0)`、`H2(0, 3)`、`H3(0, 6)`（单位：m）停机坪，在任务阶段按 `4.0 m` 高度分层（巡航分层目标 `18 / 22 / 26 m`，起飞阶段高度见下表）同步完成集群任务验证（3 架 PX4 与 Gazebo 9 路相机无头渲染在 2 号 GPU 下实测实时倍速约 `0.4x`）：
+
+| 验证项目 | 三机实测结果（`drone_1 / drone_2 / drone_3`） | 约束与安全状态 |
 | :--- | :--- | :--- |
-| `MPC_XY_VEL_MAX` | `14.0000` m/s | 允许的最大水平飞行速度 |
-| `MPC_XY_CRUISE` | `6.5000` m/s | 自动航线下的基准巡航速度 |
-| `MPC_ACC_HOR` | `8.0000` m/s² | 常规自主航线下的水平加速度上限 |
-| `MPC_ACC_HOR_MAX` | `10.5000` m/s² | PX4 位置控制环允许达到的最大水平加速度（含 Offboard 模式） |
-| `MPC_JERK_AUTO` | `18.0000` m/s³ | 轨迹平滑时的加加速度上限 |
-| `MPC_YAWRAUTO_MAX` | `180.0000` deg/s | 自动转弯时的偏航角速度上限 |
-| `MC_YAWRATE_MAX` | `220.0000` deg/s | 机体系下的最大偏航角速率 |
-| `MPC_TILTMAX_AIR` | `55.0000` deg | 飞行过程中允许的最大机身倾角 |
-| `GF_MAX_HOR_DIST` | `150.0000` m | 地理围栏允许飞出的最大水平距离 |
-| `COM_OBL_RC_ACT` | `3` | Offboard 断联后的动作（`3` 表示执行 PX4 自动返航） |
-
-### 2. 三档阶跃响应与 PX4 机载估计加速度实测 (`step_dist:=45.0`)
-
-测试时让飞机沿边长 `45 m` 的矩形航线依次切换三档飞行，记录里程计和 PX4 估计加速度响应：
-
-| 测试工况与指标 | 实测结果 | 测量来源与物理说明 |
-| :--- | :--- | :--- |
-| **常规非交战档 `TRACK` (`max_step_default=0.225` → `4.5 m/s`)** | 连续 `2 s` 稳态均值 **`4.15 m/s`**；峰值 **`4.25 m/s`** | 在 `45 m` 矩形第一边测得（`v0.2.1`）。接入 `regulate_regular_horizontal()` 的 S 型速度斜坡与 PX4 位置比例环反补后，消除了 `0.2.0` 版本因叠加 `MPC_XY_P=1.6` 拉距引起的速度冲高（`4.97 m/s` / `5.51 m/s`），稳定保持在 `4.5 m/s` 稳态约束与 `5.0 m/s` 峰值约束以内。这一段的里程计水平合加速度峰值为 `4.79 m/s²`，PX4 `ax/ay` 估计加速度峰值为 `4.52 m/s²`（第 95 百分位为 `3.39 m/s²`）。 |
-| **快速拦截档 `INTERCEPT` (`max_step_intercept=0.38` → `7.6 m/s`)** | 连续 `2 s` 稳态均值 **`8.90 m/s`**；峰值 **`10.07 m/s`** | 在直角转入第二边时测得（包含切换档位后最大拉距放宽到 `2.4 m` 所引起的短时反馈超调）。里程计（`Odometry`）水平合加速度峰值为 `11.57 m/s²`，直接采样 PX4 `/fmu/out/vehicle_local_position` 得到的 `ax/ay` 水平合加速度峰值达到 **`11.80 m/s²`**（第 95 百分位达到 **`9.49 m/s²`**）。 |
-| **末端攻击档 `ATTACK` (`max_step_attack=0.62` → `12.4 m/s`)** | 连续 `2 s` 稳态均值 **`13.02 m/s`**；峰值 **`13.26 m/s`** | 在直角转入第三边时测得。里程计（`Odometry`）水平合加速度峰值为 `10.07 m/s²`，PX4 估计的 `ax/ay` 水平合加速度峰值为 **`9.33 m/s²`**（第 95 百分位为 `8.84 m/s²`）。 |
-| **偏航角速度峰值 $\dot{\psi}_{\text{max}}$** | **`177.4 deg/s`** | 在直角切换航向的瞬间测得，接近 `MPC_YAWRAUTO_MAX=180.0 deg/s` 上限。 |
-| **最小转弯半径近似估算 $R_{\text{min}}$** | **`1.46 m`** | 由 `TRACK` 档稳态平飞速度（`4.15 m/s`）的平方除以整次测试测得的最大瞬时水平加速度（`11.80 m/s²`）估算得到的理论下限（若按可持续的 `10.5 m/s²` 计算约为 `1.64 m`）。 |
-
-> **关于 `MPC_ACC_HOR=8.0` 与 `MPC_ACC_HOR_MAX=10.5` 的实测结论**：
-> 虽然飞控桥接节点在 `INTERCEPT` 档对前馈加速度 `acc_cmd` 做了 `8.0 m/s²` 限幅，但进入 Offboard 模式同时发送位置期望、速度和加速度指令后，PX4 `PositionControl` 会把位置与速度误差的反馈控制量叠加到前馈上，最终统一按 **`MPC_ACC_HOR_MAX`（`10.5 m/s²`）** 钳位，并不会被限制在 `MPC_ACC_HOR`（`8.0 m/s²`）。实测 `INTERCEPT` 阶段 PX4 估计的水平合加速度 `ax/ay` 第 95 百分位达到 `9.49 m/s²`、瞬时峰值达到 `11.80 m/s²`，证实 `px4-rc.params` 里预留的 `10.5 m/s²` 加速能力可以发挥出来。
-
-### 3. `PATROL` 限幅、`4.0 m/s` 动态追踪与动作切换专项验证
-
-| 测试项目 | 实测数值 | 验证情况说明 |
-| :--- | :--- | :--- |
-| **`PATROL` 单机直线长段巡逻（`36 s` + 双路相机）** | `[5, 36] s` 稳态均值 **`4.151 m/s`**（`2 s` 滚动稳态最大 **`4.208 m/s`**），全段峰值 **`4.237 m/s`**；起步加速后 `03~06 s` 短时回落至 `3.828 m/s`，`06~36 s` 稳定保持在 `4.06 ~ 4.20 m/s` | `v0.2.1` 实测（`640×480` 下视相机与 `800×450` 云台相机同时正常转发）；超出 `4.5 m/s` 与 `5.0 m/s` 采样数均为 `0`。另在 `32 s` 巡逻中直接向 `/fmu/in/trajectory_setpoint` 与 `/gimbal_setpoint` 注入 `NaN`/`Inf` 均拦截告警且状态保持有限（稳态 `4.141 m/s`、峰值 `4.262 m/s`）。 |
-| **`PATROL` 三机同步巡逻（`36 s`，加 3 路下视相机）** | 三机滚动 `2 s` 稳态最大水平速度分别为 **`4.216 / 4.185 / 4.213 m/s`**，峰值 **`4.384 / 4.359 / 4.362 m/s`**；最小机间三维间距 `2.923 m` | `v0.2.1` 联合 `center_node` 巡逻子区实测，三机超出 `4.5 m/s` 与 `5.0 m/s` 的采样数均为 `0`；同步完成 `TAKEOFF -> HOVER`（`10.577 s`）且无未知动作告警。另已验证四包协同全栈同启通过（`flight_ctrl_pkg` + `center_node_pkg` + `vision_pkg` + `algorithm_pkg`）。 |
-| **交战与常规档双向切换（`INTERCEPT`/`ATTACK` ↔ `PATROL`/`HOVER`）** | `PATROL -> INTERCEPT` 加速至 `8.064 m/s`，切回 `PATROL` 后 **`0.784 s`** 降至 `5.0 m/s` 以下（后续峰值 `4.810 m/s`）；`ATTACK (11.894 m/s) -> PATROL` 用时 **`1.095 s`**（后续峰值 `4.876 m/s`）；`ATTACK (11.817 m/s) -> HOVER` 用时 **`0.954 s`**（后续峰值 `4.961 m/s`） | `v0.2.1` 单机双向切换实测。从常规巡逻仍可立即加速到拦截与攻击速度；切回 `PATROL` 或 `HOVER` 均在 `2 s` 内退出高速并无反弹超标。 |
-| **`TRACK` 追赶 `4.0 m/s` 直线移动目标** | 稳态均值 **`4.164 m/s`**（滚动 `2 s` 稳态最大 `4.181 m/s`，峰值 **`4.188 m/s`**），稳态水平间距均值 `22.15 m`（范围 `20.70 ~ 23.22 m`） | `v0.2.1` 复飞后测试。跟踪与巡逻期间向 `/{drone_id}/action` 注入 `'patrol'`、`'PATROL '`、`'PATROLx'`、`'RESUME_PATROL'` 均触发未知动作告警并保持原动作档位。 |
-| **`TRACK` 跟随 `4.0 m/s` 圆轨迹绕飞（半径 `12 m`）** | 稳态均值 **`4.083 m/s`**（标准差 **`0.021 m/s`**，峰值 **`4.159 m/s`**），半径误差均值 **`0.186 m`**，高度 `15.00 m`（标准差 `0.006 m`） | `v0.2.1` 实测数据。连续转弯工况下速度波动较 `0.2.0`（标准差 `0.17 m/s`）显著减小，未出现超出 `4.5 m/s` 采样点。 |
-| **空中失联触发 PX4 原生 `RTL` 保护** | 距起飞点 `35.21 m` 断开心跳后 **`1.658 s`** 切入 `FAILSAFE_RTL`（`nav_state=5`），`25.058 s` 完成自主返航触地并 disarm，落地距起飞点 **`0.103 m`** | `v0.2.1` 实测验证空中失联保护逻辑保持完整生效。 |
-
-### 4. 三机停机坪校准与同步返航着陆实测结果（`start_px4_swarm.sh 3 1 1` + `flight_ctrl_swarm.launch.py`）
-
-| 无人机编号 | 停机坪目标 ENU 坐标（单位：m） | 起飞前 `/state` 实测 `(x, y)` | 同步 `RETURN` 触地停机位置 `(x, y, z)` | 返航落地水平偏差 `err_xy` |
-| :--- | :--- | :--- | :--- | :--- |
-| `drone_1` | `(0.0, 0.0)` | `(-0.018, -0.042)` | `(0.217, -0.220, 0.004)` | **`0.309 m`** |
-| `drone_2` | `(0.0, 3.0)` | `(0.024, 3.029)` | `(-0.191, 2.968, -0.061)` | **`0.194 m`** |
-| `drone_3` | `(0.0, 6.0)` | `(0.000, 5.988)` | `(-0.099, 5.819, -0.002)` | **`0.206 m`** |
+| **起飞与对齐就绪** | 全部 EKF 对齐就绪耗时 `24.81 s`（墙钟时间）；初始全局 ENU 水平坐标分别为 `[0.016, 0.027]`、`[-0.006, 2.984]`、`[0.003, 6.042] m`；起飞到达 `23.5 / 27.6 / 27.9 m` | 机间最小三维距离 `3.06 m` |
+| **`TRACK`（`30 m/s` 档）** | 实飞峰值合速度 `29.0 / 29.7 / 28.1 m/s` | 机间最小三维距离 `3.02 m` |
+| **`INTERCEPT`（`100 m/s` 档）** | 三机实飞峰值合速度均为 **`99.7 m/s`** | 机间最小三维距离 `3.02 m` |
+| **`RETURN`（同步返航）** | 返航抵达各自停机坪水平偏差分别为 **`1.89 / 6.62 / 2.84 m`**（墙钟耗时 `89.8 s`） | 全程最小机间三维距离 **`2.97 m`**，三机均未触发地理围栏越界 |
+| **`LAND`（同步着陆）** | 三机均安全降落停桨并进入 `PX4 Bridge (GROUND/RETURN)` 状态（墙钟耗时 `63.6 s`） | 三机均正常降落并回到地面待命状态，无碰撞发生 |
+| **9 路相机并发数据流** | `omni_0`: **`666 / 661 / 671`** 帧（`480×480`）；`omni_1`: **`670 / 657 / 668`** 帧（`480×480`）；`camera_high`: **`870 / 878 / 880`** 帧（`1280×720`） | 全部 9 路视觉话题在 2 号 GPU 下持续输出图像与内参 |
 
 ---
 
-## 六、与中枢及视觉模块配合说明
+## 六、第一阶段多旋翼仿真配置、兼容接口与历史基准
 
-1. **`TRACK` / `HOVER` 高度保护分工（`min_track_alt` 参数默认 `0.0`）**：
-   - `px4_bridge_node` 及 `flight_ctrl_single.launch.py`、`flight_ctrl_swarm.launch.py` 默认均将 `min_track_alt` 设为 `0.0`（关闭桥接侧 `TRACK`/`HOVER` 最低高度钳位），由中枢 `center_node` 的 `MIN_ALT`（`3.1 m`）统一负责非起飞降落状态的最低高度保护。
-   - 关闭该静默钳位后，中枢发出的目标高度加 `0.5 m` 环绕偏移（如 `5.5 m` 目标对应 `6.0 m` 环绕）及三机避碰 `COLLISION_CLIMB_STEP = 2.0 m` 战术拉升可按原值生效；其余模式（`ATTACK`/`INTERCEPT`/`PATROL`/`TAKEOFF`/`RETURN`）同样不经过 `min_track_alt` 钳位。
-   - 如需在特定试飞场景临时启用桥接侧下限，可通过启动参数 `min_track_alt:=3.1` 或运行时执行 `ros2 param set /px4_bridge_drone_1 min_track_alt 3.1` 即时生效；当 `min_track_alt > 0` 且实际触发钳位时，节点会节流输出 `WARN` 告警（标明原目标高度与钳位阈值）。
-2. **与中枢及启动器配合时需要注意的停机坪坐标**：
-   - 中枢节点发布期望目标、机动动作和心跳话题后，飞控节点会按第二节的协议直接执行，双方不需要修改接口结构。
-   - 飞控模块默认按 `(0, 0)`、`(0, 3)` 和 `(0, 6)`（单位：m）计算三架无人机在世界坐标系里的停机坪偏移（与场地模型 `moving_target_arena.sdf` 以及中枢返航坐标 `home_y = my_index * 3.0` 一致）。与仿真总启动器配合测试三机飞行时，需要确认启动器同样按照 `3.0 m` 的间距生成三架飞机，否则二号机和三号机的上报坐标会出现固定偏差。
-3. **视觉节点参数配置**：
-   - 在启动视觉节点配合机载 `35°` 前斜相机运行时，可以通过下面这组参数传入相机的安装姿态和参考目标高度：
-     ```bash
-     ros2 run vision_pkg vision_node --ros-args \
-       -p camera_mount_rpy:="[0.95993109, 0.0, -1.57079633]" \
-       -p ground_z:=5.8
-     ```
+1. **第一阶段多旋翼仿真配置与历史基准**：
+   - 通过配置 `vehicle_profile:=x500` 与 `camera_profile:=v1_legacy`（并按需传入上述第一阶段速度与控制频率参数 `control_hz:=50.0`、`max_step_default:=0.225`、`max_step_intercept:=0.38`、`max_step_attack:=0.62`），仍可完整运行第一阶段 `50 Hz` 多旋翼位置前馈控制、`regulate_regular_horizontal()`（常规 `4.5 m/s`、`INTERCEPT 7.6 m/s`、`ATTACK 12.4 m/s`）、`PATROL` 限幅以及 `min_track_alt = 0.0` 默认配置。
+   - 在 `x500` 构型与 PX4 `v1.17.0` 下的前期实测基准中，三档阶跃测试的 `2 s` 稳态速度均值分别为 `4.15 m/s`、`8.90 m/s` 与 `13.02 m/s`；`PATROL` 单机稳态均值 `4.151 m/s`；三机停机坪 `RETURN` 落地偏差分别为 `0.309 m`、`0.194 m`、`0.206 m`。
+2. **与中枢、视觉模块配合事项**：
+   - 节点默认按全局 ENU 坐标 `(0, 0)`、`(0, 3)`、`(0, 6)` 计算三机停机坪偏移；与联合仿真启动器对接时需保持 `3.0 m` 间距一致，或通过 `offset_y_drone_*` 参数对齐。
+   - 视觉节点接入第一阶段前斜 35° 相机（`camera_profile:=v1_legacy`）时，第一版视觉节点可保持原有 `-p camera_mount_rpy:="[0.95993109, 0.0, -1.57079633]"` 配置；接入第二阶段 `blackbird` 时可订阅 `/{drone_id}/omni_0/image_raw`、`/{drone_id}/omni_1/image_raw` 与 `/{drone_id}/camera_high/image_raw`，并按模型挂载几何同步校核 `vision_pkg` 中的相机外参。
+3. **PX4 多版本适配与无地面站支持**：
+   - `versioned_px4_topic()` 在运行时自动识别 `_v1`（`v1.17+`）与无后缀（`v1.15.4`）DDS 话题；`BatteryStatus` 读取逻辑已避开 `v1.17.0` 废弃字段。`start_px4_swarm.sh` 支持将 `PX4_PARAM_*` 环境变量与 `px4-rc.mavlink` 一同注入，确保无地面站环境下 `NAV_DLL_ACT = 0` 生效。
 
 ---
 
-## 七、PX4 版本兼容性要点 (`v1.17.0` / `v1.15.4`)
+## 七、版本修订记录
 
-1. **自动适配不同 PX4 版本的 DDS 话题后缀**：`coord_utils.py` 里的 `versioned_px4_topic()` 会在运行时读取每类 PX4 消息的 `MESSAGE_VERSION`（例如 `v1.17.0` 为 `_v1`，`v1.15.4` 为无后缀），自动拼出实际需要订阅或发布的话题名。
-2. **电池消息兼容**：`px4_bridge_node.py` 已经不再读取 `v1.17.0` 中已废弃的滤波电流和电压字段，可以同时兼容 `v1.15.4` 和 `v1.17.0` 两个版本的 `BatteryStatus` 消息。
-3. **无地面站环境下的自检与参数配置**：`setup.py` 会把 `scripts/*.mavlink` 一并安装进 ROS 2 包目录；`start_px4_swarm.sh` 在启动时把 `scripts/` 加入 `PATH` 并设置 `PX4_RC_PARAMS_POST`，在默认机型脚本执行完毕后自动将 `NAV_DLL_ACT` 设为 `0`，确保在没有地面站时也能顺利通过起飞前自检。
-4. **配套仓库版本**：建议保证 `PX4-Autopilot` 与 `px4_msgs` 的版本配对（如 `v1.17.0` 配 `release/1.17`）；如果升级了 `px4_msgs`，请重新编译一次 `flight_ctrl_pkg`。
-
----
-
-## 八、版本修订说明
-
-| 版本 | 日期 | 主要修改内容 |
+| 版本 / 阶段 | 日期 | 主要修改与验证内容 |
 | :--- | :--- | :--- |
-| **`0.2.2`** | 2026-12-16 | 1. 将 `px4_bridge_node.py`、`flight_ctrl_single.launch.py` 与 `flight_ctrl_swarm.launch.py` 中的 `min_track_alt` 默认值统一调整为 `0.0`（关闭 `TRACK`/`HOVER` 下的 `8.0 m` 静默钳位，由中枢 `MIN_ALT` 统一负责低空高度保护），避免干扰 `target_z + 0.5 m` 环绕偏置与避碰 `+2.0 m` 战术拉升；<br>2. 在 `px4_bridge_node.py` 中新增动态参数回调 `_on_params_changed()`，支持运行时通过 `ros2 param set` 修改 `min_track_alt`（拒绝负数、布尔值与非有限数），并在显式启用且触发钳位时输出节流 `WARN` 告警（含原值与钳位值）；<br>3. 扩展至 29 项单元测试并在 `PX4 v1.17.0` + 最新 `center_node` 三机仿真中实测通过：`5.5 m` 目标单机 `TRACK` 实飞稳定在 `5.985 m`（`+0.5 m`）；`5.0 m` 目标三机并发 `TRACK` 下实飞分离为 `5.484 m`、`7.485 m` 与 `9.487 m`；运行时 `ros2 param set` 修改 `6.5` 与恢复 `0.0` 即时生效。 |
-| **`0.2.1`** | 2026-12-04 | 1. 保持 `PATROL` 复用常规非交战档限幅（`max_step_default=0.225` 对应 `4.5 m/s`，`gain_p=0.40`，`max_tether=0.9 m`），不新增单独档位分支；<br>2. 在 `coord_utils.py` 中新增常规档水平参考调节器 `regulate_regular_horizontal()`（含非有限数过滤）并接入 `px4_bridge_node` 常规分支，通过一阶低通平滑、加速度限幅与 PX4 位置环反补消除超调，并在交战档切回常规档时对齐虚拟位置与速度初值；<br>3. 为 `/{drone_id}/action` 增加 7 动作全大写精确白名单校验，并对期望坐标与云台输入补充 `NaN` 与 `Inf` 拦截，异常输入下告警并保持原状态；<br>4. `PX4 v1.17.0` 全流程实测通过（26 项单元测试、单机双相机/标定/双向切档/圆轨迹绕飞/失联 `RTL`、三机加相机巡逻返航及四包全栈同启）：`PATROL` 单机与三机稳态 `4.15 ~ 4.22 m/s`、峰值 `4.24 ~ 4.38 m/s`（超出 `4.5 m/s` 采样均为 0），交战档切回 `PATROL` 或 `HOVER` 在 `0.78 ~ 1.10 s` 内回落至 `5.0 m/s` 以下。 |
-| **`0.2.0`** | 2026-11-30 | 1. 将非交战状态 `max_step_default` 由 `0.14`（`2.8 m/s`）提高至 `0.225`（`4.5 m/s`），并保持 `INTERCEPT`（`7.6 m/s`）与 `ATTACK`（`12.4 m/s`）限幅及各档增益不变；<br>2. 将 `flight_ctrl_swarm.launch.py` 与 `start_px4_swarm.sh` 的三机停机坪 Y 轴偏移统一为 `0.0 m`、`3.0 m` 和 `6.0 m`，同时保留通过启动参数修改偏移量的接口；<br>3. 补齐 `setup.py` 对 `scripts/*.mavlink` 的安装规则；<br>4. 升级 `dynamics_calibrator.py` 支持三档测速、PX4 `ax/ay` 直接采样及参数读取，并根据 PX4 `v1.17.0` 软件在环仿真的实测结果更新了第五节的性能基准数据，同时修正 `heartbeat_timeout`（`1.5 s`）等接口参数与术语说明。 |
-| **`0.1.0`** | — | 初始版本，包含 50 Hz uXRCE-DDS 桥接、位置期望与速度、加速度前馈控制、相机图像转发、心跳超时保护与基础标定节点。 |
+| **`0.2.2`（第二阶段集成）** | 2026-12-26 | 1. 完成 `blackbird` 尾座构型建模、`px4-blackbird.params` 参数集、`px4_stage2_limits.patch` PX4 参数上限扩展、`2000 × 2000 m` 世界场地及单机三路、三机九路相机接入；<br>2. 在 `coord_utils.py` 与 `px4_bridge_node.py` 中接入 `100 Hz` 连续悬停至 `200 m/s` SO(3) 气动逆解控制、平飞语义 FLU 状态转换与 `compute_blackbird_gimbal_joints()` 云台逆运动学解算，实现 `30 / 100 / 200 m/s` 分档，并加入高速转弯防抬升、防跨零反滚、超 `90°` 压升防冲顶以及低空优先拉起保护；<br>3. 实现分段心跳保护（合速度不低于 `100 m/s` 时收紧至 `0.5 s`）与 `FAILSAFE_DECEL -> AUTO_RTL` 先气动减速后返航的完整保护流程；<br>4. 完成 2 号 GPU 联合仿真测试：38 项单元测试全部通过；单机实飞达到 `199.95 m/s`，以 `1.6 m` 的返航水平偏差完成全自主着陆停桨，并在 `122.9 m/s` 断链测试中安全降落；三机集群与九路相机同步完成 `100 m/s` 拦截、自主返航停桨与稳定图像流传输。 |
+| **`0.2.2`（低空下限解耦）** | 2026-12-16 | 将节点及两份启动文件的 `min_track_alt` 默认值统一调整为 `0.0`，取消桥接侧在 `TRACK` 与 `HOVER` 模式下原有的 `8.0 m` 最低高度限制；新增 `ros2 param set` 动态参数支持与显式启用钳位时的 `WARN` 节流告警。 |
+| **`0.2.1`** | 2026-12-04 | 保持 `PATROL` 复用常规档限幅（`4.5 m/s`），新增 `regulate_regular_horizontal()`、7 动作全大写白名单以及非有限数值坐标与视线输入拦截，完成多节点联合启动与动作切换测试。 |
+| **`0.2.0`** | 2026-11-30 | 将第一阶段 `max_step_default` 调整为 `0.225`（`4.5 m/s`），统一三机 `0 / 3 / 6 m` 停机坪偏移，补全 `.mavlink` 安装规则与动力学标定节点扩展。 |
+| **`0.1.0`** | — | 初始版本，完成 50 Hz PX4 uXRCE-DDS 桥接、速度加速度前馈、相机转发与心跳超时 `RTL` 保护。 |

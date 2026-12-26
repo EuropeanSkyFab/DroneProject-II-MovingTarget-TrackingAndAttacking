@@ -11,26 +11,26 @@ param set COM_OF_LOSS_T 0.5
 param set COM_LOW_BAT_ACT 2
 param set GF_ACTION 2
 param set GF_SOURCE 0
-param set GF_MAX_HOR_DIST 150.0
-param set GF_MAX_VER_DIST 45.0
-param set RTL_RETURN_ALT 15.0
+param set GF_MAX_HOR_DIST 1500.0
+param set GF_MAX_VER_DIST 70.0
+param set RTL_RETURN_ALT 20.0
 param set RTL_DESCEND_ALT 5.0
 param set RTL_LAND_DELAY 0.0
 param set MPC_LAND_SPEED 1.2
 param set MPC_LAND_ALT2 3.0
 
 # -------------------- 2. 全链路高机动串级动力学调优 --------------------
-param set MPC_TILTMAX_AIR 55.0
+param set MPC_TILTMAX_AIR 75.0
 param set MPC_THR_MAX 0.95
 param set MPC_XY_P 1.6
 param set MPC_Z_P 1.4
-param set MPC_XY_VEL_MAX 14.0
-param set MPC_XY_CRUISE 6.5
-param set MPC_Z_VEL_MAX_UP 5.0
-param set MPC_Z_VEL_MAX_DN 3.5
-param set MPC_ACC_HOR 8.0
-param set MPC_ACC_HOR_MAX 10.5
-param set MPC_JERK_AUTO 18.0
+param set MPC_XY_VEL_MAX 30.0
+param set MPC_XY_CRUISE 18.0
+param set MPC_Z_VEL_MAX_UP 6.0
+param set MPC_Z_VEL_MAX_DN 4.0
+param set MPC_ACC_HOR 15.0
+param set MPC_ACC_HOR_MAX 20.0
+param set MPC_JERK_AUTO 30.0
 param set MPC_XY_TRAJ_P 0.85
 param set MPC_XY_VEL_P_ACC 2.2
 param set MPC_XY_VEL_D_ACC 0.25

@@ -50,13 +50,14 @@ PX4_PARAM_SNAPSHOT_KEYS: Tuple[str, ...] = (
 _PARAM_LINE_RE = re.compile(r'^\s*param\s+set(?:-default)?\s+([A-Z0-9_]+)\s+([^\s#]+)')
 
 
-def find_px4_params_file() -> Optional[Path]:
-    """定位随包安装或源码目录下的 px4-rc.params 文件。"""
-    source_candidate = Path(__file__).resolve().parent.parent / 'scripts' / 'px4-rc.params'
+def find_px4_params_file(vehicle_profile: str = 'px4-rc') -> Optional[Path]:
+    """定位随包安装或源码目录下的 PX4 参数文件（默认 px4-rc.params，支持 blackbird）。"""
+    fname = 'px4-blackbird.params' if str(vehicle_profile).strip().lower() == 'blackbird' else 'px4-rc.params'
+    source_candidate = Path(__file__).resolve().parent.parent / 'scripts' / fname
     try:
         from ament_index_python.packages import get_package_share_directory
 
-        share_candidate = Path(get_package_share_directory('flight_ctrl_pkg')) / 'scripts' / 'px4-rc.params'
+        share_candidate = Path(get_package_share_directory('flight_ctrl_pkg')) / 'scripts' / fname
         if share_candidate.is_file():
             return share_candidate
     except Exception:
@@ -188,14 +189,22 @@ class DynamicsCalibrator(Node):
 
         self.declare_parameter('drone_id', 'drone_1')
         self.declare_parameter('px4_ns', '')
-        self.declare_parameter('cruise_alt', 8.0)
+        self.declare_parameter('cruise_alt', 12.0)
         self.declare_parameter('step_dist', 45.0)
+        self.declare_parameter('track_target_speed', 30.0)
+        self.declare_parameter('intercept_target_speed', 100.0)
+        self.declare_parameter('attack_target_speed', 200.0)
+        self.declare_parameter('vehicle_profile', 'blackbird')
 
         self.drone_id: str = str(self.get_parameter('drone_id').value)
         raw_ns: str = str(self.get_parameter('px4_ns').value).strip().strip('/')
         self.px4_prefix: str = f'/{raw_ns}' if raw_ns else ''
         self.cruise_alt: float = float(self.get_parameter('cruise_alt').value)
         self.step_dist: float = float(self.get_parameter('step_dist').value)
+        self.track_target_speed: float = float(self.get_parameter('track_target_speed').value)
+        self.intercept_target_speed: float = float(self.get_parameter('intercept_target_speed').value)
+        self.attack_target_speed: float = float(self.get_parameter('attack_target_speed').value)
+        self.vehicle_profile: str = str(self.get_parameter('vehicle_profile').value)
 
         self.state: Optional[Odometry] = None
         self.samples: List[OdomSample] = []
@@ -289,10 +298,10 @@ class DynamicsCalibrator(Node):
 
         if self.phase == 'TAKEOFF':
             self._send_target(self.origin_xy[0], self.origin_xy[1], self.cruise_alt, 'TAKEOFF')
-            if abs(pos.z - self.cruise_alt) < 0.5 and elapsed > 4.0:
+            if abs(pos.z - self.cruise_alt) < 0.8 and elapsed > 4.0:
                 self.phase = 'STEP_TRACK'
                 self.phase_start = now
-                self.get_logger().info('阶段 2/5：测试 TRACK 常规巡航阶跃响应 (限幅 4.5 m/s)...')
+                self.get_logger().info(f'阶段 2/5：测试 TRACK 常规巡航阶跃响应 (限幅 {self.track_target_speed:.1f} m/s)...')
             return
 
         if self.phase == 'STEP_TRACK':
@@ -300,12 +309,12 @@ class DynamicsCalibrator(Node):
             wp_y = self.origin_xy[1]
             self._send_target(wp_x, wp_y, self.cruise_alt, 'TRACK')
             dist_wp = math.hypot(wp_x - pos.x, wp_y - pos.y)
-            max_dur = max(16.0, self.step_dist / 4.5 + 6.0)
-            if (elapsed > 8.0 and dist_wp < 2.5 and speed_xy < 1.0) or elapsed > max_dur:
+            max_dur = max(16.0, self.step_dist / max(4.5, self.track_target_speed * 0.5) + 6.0)
+            if (elapsed > 6.0 and dist_wp < 5.0 and speed_xy < 2.0) or elapsed > max_dur:
                 self._record_phase('TRACK', self.phase_start, now)
                 self.phase = 'STEP_INTERCEPT'
                 self.phase_start = now
-                self.get_logger().info('阶段 3/5：测试 INTERCEPT 快速拦截阶跃响应 (限幅 7.6 m/s)...')
+                self.get_logger().info(f'阶段 3/5：测试 INTERCEPT 快速拦截阶跃响应 (限幅 {self.intercept_target_speed:.1f} m/s)...')
             return
 
         if self.phase == 'STEP_INTERCEPT':
@@ -313,12 +322,12 @@ class DynamicsCalibrator(Node):
             wp_y = self.origin_xy[1] + self.step_dist
             self._send_target(wp_x, wp_y, self.cruise_alt, 'INTERCEPT')
             dist_wp = math.hypot(wp_x - pos.x, wp_y - pos.y)
-            max_dur = max(12.0, self.step_dist / 7.6 + 5.0)
-            if (elapsed > 6.0 and dist_wp < 2.5 and speed_xy < 1.2) or elapsed > max_dur:
+            max_dur = max(12.0, self.step_dist / max(7.6, self.intercept_target_speed * 0.4) + 5.0)
+            if (elapsed > 5.0 and dist_wp < 5.0 and speed_xy < 2.5) or elapsed > max_dur:
                 self._record_phase('INTERCEPT', self.phase_start, now)
                 self.phase = 'STEP_ATTACK'
                 self.phase_start = now
-                self.get_logger().info('阶段 4/5：测试 ATTACK 全速冲刺阶跃响应 (限幅 12.4 m/s)...')
+                self.get_logger().info(f'阶段 4/5：测试 ATTACK 全速冲刺阶跃响应 (限幅 {self.attack_target_speed:.1f} m/s)...')
             return
 
         if self.phase == 'STEP_ATTACK':
@@ -326,8 +335,8 @@ class DynamicsCalibrator(Node):
             wp_y = self.origin_xy[1] + self.step_dist
             self._send_target(wp_x, wp_y, self.cruise_alt, 'ATTACK')
             dist_wp = math.hypot(wp_x - pos.x, wp_y - pos.y)
-            max_dur = max(11.0, self.step_dist / 12.4 + 5.0)
-            if (elapsed > 5.0 and dist_wp < 2.5 and speed_xy < 1.5) or elapsed > max_dur:
+            max_dur = max(11.0, self.step_dist / max(12.4, self.attack_target_speed * 0.4) + 5.0)
+            if (elapsed > 5.0 and dist_wp < 6.0 and speed_xy < 3.0) or elapsed > max_dur:
                 self._record_phase('ATTACK', self.phase_start, now)
                 self.phase = 'RETURN'
                 self.phase_start = now
@@ -338,12 +347,12 @@ class DynamicsCalibrator(Node):
 
         if self.phase == 'RETURN':
             dist_home = math.hypot(self.origin_xy[0] - pos.x, self.origin_xy[1] - pos.y)
-            return_timeout = max(14.0, self.step_dist / 4.5 + 5.0)
-            if not self.return_descend and ((dist_home < 1.8 and speed_xy < 0.8) or elapsed > return_timeout):
+            return_timeout = max(20.0, self.step_dist / 8.0 + 10.0)
+            if not self.return_descend and ((dist_home < 3.0 and speed_xy < 1.2) or elapsed > return_timeout):
                 self.return_descend = True
             target_z = 0.0 if self.return_descend else self.cruise_alt
             self._send_target(self.origin_xy[0], self.origin_xy[1], target_z, 'RETURN')
-            if (self.return_descend and pos.z < 0.38 and speed_xy < 0.25) or elapsed > return_timeout + 16.0:
+            if (self.return_descend and pos.z < 0.45 and speed_xy < 0.35) or elapsed > return_timeout + 18.0:
                 self.get_logger().info('标定完成，安全落地！')
                 raise SystemExit(0)
 
@@ -378,7 +387,7 @@ class DynamicsCalibrator(Node):
         a_ref = max(a_lpos_max, a_odom_max, 0.5)
         r_min = (v_cruise_steady ** 2 / a_ref) if v_cruise_steady > 0.1 else 0.0
 
-        params_snap = parse_px4_params_file(find_px4_params_file())
+        params_snap = parse_px4_params_file(find_px4_params_file(self.vehicle_profile))
         params_lines = (
             '\n'.join(f'    {k:<16} = {v}' for k, v in params_snap.items())
             if params_snap

@@ -11,7 +11,7 @@ from diagnostic_msgs.msg import DiagnosticStatus
 from geometry_msgs.msg import PoseStamped
 from vision_pkg_interfaces.msg import GimbalSetpoint
 from launch import LaunchContext
-from px4_msgs.msg import VehicleCommand, VehicleLocalPosition, VehicleStatus
+from px4_msgs.msg import VehicleAttitude, VehicleAttitudeSetpoint, VehicleCommand, VehicleLocalPosition, VehicleStatus
 import rclpy
 from rclpy.parameter import Parameter
 from std_msgs.msg import Empty, String
@@ -58,16 +58,28 @@ def _make_target(x: float, y: float, z: float) -> PoseStamped:
     return msg
 
 
-def _setup_node(heartbeat_timeout: float = 1.0):
+def _setup_node(heartbeat_timeout: float = 1.0, vehicle_profile: str = 'x500_v2_cam_test', legacy_steps: bool = True):
     node = Px4BridgeNode()
     node.timer.cancel()
+    node.vehicle_profile = vehicle_profile
     node.heartbeat_timeout = float(heartbeat_timeout)
+    if legacy_steps:
+        node.control_hz = 50.0
+        node.dt = 0.02
+        node.max_step_default = 0.225
+        node.max_step_intercept = 0.38
+        node.max_step_attack = 0.62
+        node.target_max_jump_m = 1.8
+        node.target_max_vel_hor = 5.0
+        node.target_max_vel_vert = 2.5
     cmds = _CapturePub()
     offboards = _CapturePub()
     trajs = _CapturePub()
+    att_sps = _CapturePub()
     node.cmd_pub = cmds
     node.offboard_mode_pub = offboards
     node.traj_pub = trajs
+    node.att_sp_pub = att_sps
     node._status_callback(
         _make_status(VehicleStatus.ARMING_STATE_DISARMED, VehicleStatus.NAVIGATION_STATE_AUTO_LOITER)
     )
@@ -205,33 +217,38 @@ def test_normal_vertical_land_target_keeps_landing_behavior():
 
 
 def test_px4_rc_params_sets_return_mode_on_offboard_loss():
-    """Verify px4-rc.params configures COM_OBL_RC_ACT=3 (Return mode)."""
-    params_path = Path(__file__).resolve().parent.parent / 'scripts' / 'px4-rc.params'
-    text = params_path.read_text(encoding='utf-8')
-    m_act = re.search(r'^param\s+set\s+COM_OBL_RC_ACT\s+(\d+)', text, re.MULTILINE)
-    assert m_act is not None and int(m_act.group(1)) == 3
+    """Verify px4-rc.params and px4-blackbird.params configure COM_OBL_RC_ACT=3 and 1500m GF."""
+    scripts_dir = Path(__file__).resolve().parent.parent / 'scripts'
+    for fname in ('px4-rc.params', 'px4-blackbird.params'):
+        text = (scripts_dir / fname).read_text(encoding='utf-8')
+        m_act = re.search(r'^param\s+set\s+COM_OBL_RC_ACT\s+(\d+)', text, re.MULTILINE)
+        m_gf = re.search(r'^param\s+set\s+GF_MAX_HOR_DIST\s+([0-9.]+)', text, re.MULTILINE)
+        assert m_act is not None and int(m_act.group(1)) == 3
+        assert m_gf is not None and float(m_gf.group(1)) >= 1500.0
 
 
 def test_speed_tiers_and_heartbeat_defaults():
-    """Verify three-tier speed caps (4.5 / 7.6 / 12.4 m/s) and 1.5s heartbeat timeout."""
+    """Verify Stage 2 default three-tier speed caps (30 / 100 / 200 m/s), 1.5s regular & 0.5s high-speed HB."""
     rclpy.init()
     node = None
     try:
         node = Px4BridgeNode()
         node.timer.cancel()
+        assert node.vehicle_profile == 'blackbird'
         assert math.isclose(node.heartbeat_timeout, 1.5, abs_tol=1e-6)
-        assert math.isclose(node.max_step_default, 0.225, abs_tol=1e-6)
-        assert math.isclose(node.max_step_intercept, 0.38, abs_tol=1e-6)
-        assert math.isclose(node.max_step_attack, 0.62, abs_tol=1e-6)
+        assert math.isclose(node.high_speed_heartbeat_timeout, 0.5, abs_tol=1e-6)
+        assert math.isclose(node.max_step_default, 1.5, abs_tol=1e-6)
+        assert math.isclose(node.max_step_intercept, 5.0, abs_tol=1e-6)
+        assert math.isclose(node.max_step_attack, 10.0, abs_tol=1e-6)
 
         for action, expected_speed in [
-            ('TRACK', 4.5),
-            ('HOVER', 4.5),
-            ('RETURN', 4.5),
-            ('TAKEOFF', 4.5),
-            ('PATROL', 4.5),
-            ('INTERCEPT', 7.6),
-            ('ATTACK', 12.4),
+            ('TRACK', 30.0),
+            ('HOVER', 30.0),
+            ('RETURN', 30.0),
+            ('TAKEOFF', 30.0),
+            ('PATROL', 30.0),
+            ('INTERCEPT', 100.0),
+            ('ATTACK', 200.0),
         ]:
             msg = String()
             msg.data = action
@@ -293,7 +310,7 @@ def test_swarm_launch_and_script_helipad_offsets():
     assert bridge_offsets == {'drone_1': 0.0, 'drone_2': 3.0, 'drone_3': 6.0}
 
     script_text = (pkg_root / 'scripts' / 'start_px4_swarm.sh').read_text(encoding='utf-8')
-    assert '"0,0,0.5,0,0,0" "0,3,0.5,0,0,0" "0,6,0.5,0,0,0"' in script_text
+    assert '"0,0,${SPAWN_Z},0,0,0" "0,3,${SPAWN_Z},0,0,0" "0,6,${SPAWN_Z},0,0,0"' in script_text
 
 
 def test_patrol_uses_default_tier_speed_and_gains():
@@ -791,15 +808,18 @@ def test_launch_v2_tri_cam_and_v1_legacy_profiles_and_model_sdf():
 
     single_v2 = _collect_relays('flight_ctrl_single.launch.py', {'qos_reliability': 'reliable'})
     assert [(r['drone_id'], r['out_namespace'], r['gz_model'], r['qos_reliability']) for r in single_v2] == [
-        ('drone_1', 'omni_0', 'x500_v2_cam_test_0', 'reliable'),
-        ('drone_1', 'omni_1', 'x500_v2_cam_test_0', 'reliable'),
-        ('drone_1', 'camera_high', 'x500_v2_cam_test_0', 'reliable'),
+        ('drone_1', 'omni_0', 'blackbird_0', 'reliable'),
+        ('drone_1', 'omni_1', 'blackbird_0', 'reliable'),
+        ('drone_1', 'camera_high', 'blackbird_0', 'reliable'),
     ]
+
+    single_x500 = _collect_relays('flight_ctrl_single.launch.py', {'vehicle_profile': 'x500_v2_cam_test'})
+    assert all(r['gz_model'] == 'x500_v2_cam_test_0' for r in single_x500)
 
     swarm_v2 = _collect_relays('flight_ctrl_swarm.launch.py')
     assert len(swarm_v2) == 9
     assert {r['out_namespace'] for r in swarm_v2} == {'omni_0', 'omni_1', 'camera_high'}
-    assert all(r['gz_model'].startswith('x500_v2_cam_test_') for r in swarm_v2)
+    assert all(r['gz_model'].startswith('blackbird_') for r in swarm_v2)
 
     swarm_v1 = _collect_relays('flight_ctrl_swarm.launch.py', {'camera_profile': 'v1_legacy'})
     assert [(r['drone_id'], r['out_namespace'], r['gz_model']) for r in swarm_v1] == [
@@ -807,3 +827,67 @@ def test_launch_v2_tri_cam_and_v1_legacy_profiles_and_model_sdf():
         ('drone_2', 'camera', 'x500_down_cam_1'),
         ('drone_3', 'camera', 'x500_down_cam_2'),
     ]
+
+    # Verify blackbird model SDF sensors & arena 2km ground plane
+    bb_sdf = pkg_root / 'sim' / 'models' / 'blackbird' / 'model.sdf'
+    assert bb_sdf.is_file()
+    bb_root = ET.fromstring(bb_sdf.read_text(encoding='utf-8'))
+    bb_cams = {s.attrib['name']: s.attrib['type'] for s in bb_root.findall('.//sensor') if 'camera' in s.attrib['type']}
+    assert bb_cams == {'omni_0': 'wideanglecamera', 'omni_1': 'wideanglecamera', 'camera_high': 'camera'}
+    world_sdf = (pkg_root / 'sim' / 'worlds' / 'moving_target_arena.sdf').read_text(encoding='utf-8')
+    assert '<size>2000 2000</size>' in world_sdf
+
+
+def test_blackbird_so3_offboard_high_speed_failsafe_decel_and_handoff():
+    """Verify Blackbird uses VehicleAttitudeSetpoint airborne, 0.5s high-speed HB, and decels before RTL."""
+    rclpy.init()
+    node = None
+    try:
+        node, cmds, offboards, _trajs = _setup_node(
+            heartbeat_timeout=1.5, vehicle_profile='blackbird', legacy_steps=False
+        )
+        att_sps = node.att_sp_pub
+        node.offset_y = 3.0
+        node._status_callback(
+            _make_status(VehicleStatus.ARMING_STATE_ARMED, VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+        )
+        att = VehicleAttitude()
+        att.q = [1.0, 0.0, 0.0, 0.0]
+        node._attitude_callback(att)
+
+        # Airborne at 20m altitude, ATTACK @ 150 m/s East (NED +vy=150)
+        node.flight_phase = 'AIRBORNE'
+        node.current_action = 'ATTACK'
+        node._local_pos_callback(_make_lpos(0.0, 500.0, -20.0, vx=0.0, vy=150.0, vz=0.0))
+        node._target_callback(_make_target(1200.0, 3.0, 20.0))
+        node._heartbeat_callback(Empty())
+
+        offboards.msgs.clear()
+        att_sps.msgs.clear()
+        node._control_loop()
+        assert len(offboards.msgs) == 1
+        assert offboards.msgs[0].attitude is True
+        assert offboards.msgs[0].position is False
+        assert len(att_sps.msgs) == 1
+        assert isinstance(att_sps.msgs[0], VehicleAttitudeSetpoint)
+        assert -1.0 < att_sps.msgs[0].thrust_body[2] < 0.0
+
+        # At 150 m/s (>= 100 m/s threshold), 0.7s heartbeat loss triggers FAILSAFE_DECEL (NOT instant RTL!)
+        node.last_heartbeat_time = time.time() - 0.7
+        cmds.msgs.clear()
+        att_sps.msgs.clear()
+        node._control_loop()
+        assert node.flight_phase == 'FAILSAFE_DECEL'
+        assert not any(c.command == VehicleCommand.VEHICLE_CMD_NAV_RETURN_TO_LAUNCH for c in cmds.msgs)
+        assert len(att_sps.msgs) == 1
+
+        # Once decelerated below 18 m/s, transitions cleanly to FAILSAFE_RTL and invokes NAV_RETURN_TO_LAUNCH
+        node._local_pos_callback(_make_lpos(0.0, 200.0, -25.0, vx=0.0, vy=15.0, vz=0.0))
+        node._control_loop()
+        assert node.flight_phase == 'FAILSAFE_RTL'
+        assert any(c.command == VehicleCommand.VEHICLE_CMD_NAV_RETURN_TO_LAUNCH for c in cmds.msgs)
+    finally:
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()

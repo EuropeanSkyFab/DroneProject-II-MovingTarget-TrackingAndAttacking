@@ -4,7 +4,10 @@ import sys
 import os
 
 from flight_ctrl_pkg.coord_utils import (
+    angvel_px4_hover_frd_to_fuselage_flu,
     clamp_step_3d,
+    compute_blackbird_gimbal_joints,
+    compute_blackbird_so3_command,
     compute_gimbal_pitch_ned,
     compute_shadow_and_ff,
     compute_shadow_ff_accel,
@@ -12,9 +15,11 @@ from flight_ctrl_pkg.coord_utils import (
     compute_yawspeed_ned,
     enu_los_to_ned_pitch_yaw,
     enu_to_ned_pos,
+    flu_enu_matrix_to_px4_frd_ned,
     ned_to_enu_pos,
     ned_to_enu_vel,
     quat_frd_ned_to_flu_enu,
+    quat_px4_hover_to_fuselage_flu_enu,
     slew_yaw_ned,
     versioned_px4_topic,
     yaw_enu_to_ned,
@@ -369,3 +374,290 @@ def test_enu_los_to_ned_pitch_yaw_quadrants_and_singularity():
 
     with pytest.raises(ValueError):
         enu_los_to_ned_pitch_yaw(float('nan'), 0.0)
+
+
+def test_blackbird_so3_inverse_fuselage_transform_and_gimbal_ik():
+    # 1. Exact inverse roundtrip FLU<->PX4 FRD-NED and fuselage (+X nose) frame check
+    r_cruise_base = (
+        (0.0, 0.0, 1.0),
+        (0.0, 1.0, 0.0),
+        (-1.0, 0.0, 0.0),  # +Z_base = +X_enu (East), -X_base = +Z_enu (Up) -> [c0,c1,c2] wait!
+    )
+    # Wait: x_b=[0,0,-1], y_b=[0,1,0], z_b=[1,0,0] has +Z_base=+East, -X_base=+Up
+    r_cruise_base = (
+        (0.0, 0.0, 1.0),
+        (0.0, 1.0, 0.0),
+        (-1.0, 0.0, 0.0),
+    )
+    q_px4 = flu_enu_matrix_to_px4_frd_ned(r_cruise_base)
+    q_back = quat_frd_ned_to_flu_enu(q_px4)
+    r_back = _quat_xyzw_to_mat(*q_back)
+    for i in range(3):
+        for j in range(3):
+            assert math.isclose(r_back[i][j], r_cruise_base[i][j], abs_tol=1e-6)
+
+    q_fuse_hover = quat_px4_hover_to_fuselage_flu_enu((1.0, 0.0, 0.0, 0.0))
+    r_hover = _quat_xyzw_to_mat(*q_fuse_hover)
+    assert math.isclose(r_hover[2][0], 1.0, abs_tol=1e-6)  # +X_mesh nose points UP (+Z_enu)
+
+    q_fuse_cruise = quat_px4_hover_to_fuselage_flu_enu(q_px4)
+    r_fuse = _quat_xyzw_to_mat(*q_fuse_cruise)
+    assert math.isclose(r_fuse[0][0], 1.0, abs_tol=1e-6)   # +X_mesh nose points East (+X_enu)
+    assert math.isclose(r_fuse[1][1], 1.0, abs_tol=1e-6)   # +Y_mesh left points North (+Y_enu)
+    assert math.isclose(r_fuse[2][2], 1.0, abs_tol=1e-6)   # +Z_mesh dorsal points Up (+Z_enu)
+
+    # 2. Angular velocity transform from PX4 base_link FRD to fuselage FLU
+    assert angvel_px4_hover_frd_to_fuselage_flu((1.0, 2.0, -3.0)) == (3.0, -2.0, -1.0)
+
+    # 3. Gimbal IK during level East cruise aiming az=+15 deg, el=-20 deg
+    qy, qr, qp = compute_blackbird_gimbal_joints(q_fuse_cruise, math.radians(15.0), math.radians(-20.0))
+    assert math.isclose(math.degrees(qy), -15.0, abs_tol=1e-4)
+    assert math.isclose(math.degrees(qr), 0.0, abs_tol=1e-4)
+    assert math.isclose(math.degrees(qp), -20.0, abs_tol=1e-4)
+
+
+def test_blackbird_so3_controller_trim_at_200ms_and_hover():
+    # Hover hold -> pitch vertical (+Z_base up), thrust ~ 29.43 N (~25% max)
+    q_h, thr_h, f_h, a_h, _, aero_h = compute_blackbird_so3_command(
+        (0.0, 0.0, 12.0),
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 12.0),
+        (0.0, 0.0, 0.0),
+        desired_yaw_enu_rad=0.0,
+        vz_int=0.0,
+        dt=0.01,
+        max_speed=30.0,
+    )
+    assert not aero_h
+    assert abs(f_h - 3.0 * 9.81) < 0.5
+    assert math.isclose(thr_h, 0.25, abs_tol=0.01)
+
+    # 200 m/s level East cruise trim -> alpha ~ 0.27 deg, thrust ~ 61.3 N (~52.1% max)
+    q_200, thr_200, f_200, a_200, _, aero_200 = compute_blackbird_so3_command(
+        (200.0, 0.0, 20.0),
+        (200.0, 0.0, 0.0),
+        (1500.0, 0.0, 20.0),
+        (0.0, 0.0, 0.0),
+        desired_yaw_enu_rad=0.0,
+        vz_int=0.0,
+        dt=0.01,
+        max_speed=200.0,
+        terminal_stop=False,
+    )
+    assert aero_200
+    assert 0.20 <= a_200 <= 0.35
+    assert 59.0 <= f_200 <= 64.0
+    assert 0.49 <= thr_200 <= 0.56
+    r_fuse = _quat_xyzw_to_mat(*quat_px4_hover_to_fuselage_flu_enu(q_200))
+    assert r_fuse[0][0] > 0.999 and r_fuse[2][2] > 0.999
+
+    # Left turn vs right turn coordinated bank sign check at 100 m/s East flight
+    q_left, _, _, _, _, _ = compute_blackbird_so3_command(
+        (200.0, 0.0, 20.0),
+        (100.0, 0.0, 0.0),
+        (1500.0, 120.0, 20.0),
+        (0.0, 0.0, 0.0),
+        desired_yaw_enu_rad=0.0,
+        vz_int=0.0,
+        dt=0.01,
+        max_speed=200.0,
+        terminal_stop=False,
+    )
+    r_left = _quat_xyzw_to_mat(*quat_px4_hover_to_fuselage_flu_enu(q_left))
+    assert r_left[1][2] > 0.1  # dorsal +Z_fuse tilts +Y (LEFT) when target is North/Left
+
+    q_right, _, _, _, _, _ = compute_blackbird_so3_command(
+        (200.0, 10.0, 20.0),
+        (100.0, 0.0, 0.0),
+        (1500.0, 0.0, 20.0),
+        (0.0, 0.0, 0.0),
+        desired_yaw_enu_rad=0.0,
+        vz_int=0.0,
+        dt=0.01,
+        max_speed=200.0,
+        terminal_stop=False,
+    )
+    r_right = _quat_xyzw_to_mat(*quat_px4_hover_to_fuselage_flu_enu(q_right))
+    assert r_right[1][2] < -0.02  # dorsal +Z_fuse tilts -Y (RIGHT) when drone drifted Left
+
+    # 40 m/s forward flight turning 90 deg right with terminal_stop must cap bank within wing load capability (preserving vertical lift)
+    q_t40, _, _, a_t40, _, aero_t40 = compute_blackbird_so3_command(
+        (100.0, 0.0, 20.0),
+        (40.0, 0.0, 0.0),
+        (100.0, -400.0, 20.0),
+        (0.0, 0.0, 0.0),
+        desired_yaw_enu_rad=0.0,
+        vz_int=0.0,
+        dt=0.01,
+        max_speed=100.0,
+        terminal_stop=True,
+        max_lat_g=8.0,
+    )
+    assert aero_t40
+    r_t40 = _quat_xyzw_to_mat(*quat_px4_hover_to_fuselage_flu_enu(q_t40))
+    assert r_t40[2][2] > 0.30  # cos(bank) >= 0.30 (<= 72 deg), preserving vertical lift
+    assert a_t40 <= 18.01
+
+    # 30 m/s with 180-deg behind target pivots via 3D thrust vector instead of falling out of an idle-throttle bank
+    _, _, f_pivot, _, _, aero_pivot = compute_blackbird_so3_command(
+        (100.0, 0.0, 20.0),
+        (30.0, 0.0, 0.0),
+        (-500.0, 0.0, 20.0),
+        (0.0, 0.0, 0.0),
+        desired_yaw_enu_rad=0.0,
+        vz_int=0.0,
+        dt=0.01,
+        max_speed=100.0,
+        terminal_stop=True,
+        max_lat_g=8.0,
+    )
+    assert not aero_pivot
+    assert f_pivot >= 25.0
+
+
+def test_blackbird_so3_bank_roll_guard_curvature_lead_and_safe_flare():
+    # 1) Upright wings rolling into 8g turn at 200 m/s must attenuate normal alpha to avoid vertical pop-up
+    q_upright_e = (0.70710678, 0.0, -0.70710678, 0.0)  # level nose North, dorsal Up (approx test roll guard)
+    _, _, _, a_guarded, _, aero_g = compute_blackbird_so3_command(
+        (400.0, -200.0, 20.0),
+        (0.0, 200.0, 0.0),
+        (0.0, 0.0, 20.0),
+        (0.0, 0.0, 0.0),
+        desired_yaw_enu_rad=math.pi / 2.0,
+        vz_int=0.0,
+        dt=0.01,
+        max_speed=30.0,
+        terminal_stop=True,
+        max_lat_g=10.0,
+        q_now_ned_frd=q_upright_e,
+    )
+    assert aero_g
+    # Vertical-lift cap limits alpha while wings remain mostly upright (~1.15g..1.4g / (q*S*CLa) < 1.2 deg)
+    assert a_guarded < 1.5
+
+    # 2) Once banked ~83 deg left toward target, curvature lead raises alpha_sp cleanly for 8g turn
+    # Left 83 deg in FRD while flying North (-Z_frd = +N): +X_frd = East-Down (dorsal -X_frd = West-Up)
+    c_p, s_p = math.cos(math.radians(-45.0)), math.sin(math.radians(-45.0))
+    # Compute aligned quaternion by calling once with q_now=None and feeding resulting q_px4 back as q_now
+    q_cmd_bank, _, _, a_nolead_ref, _, _ = compute_blackbird_so3_command(
+        (400.0, -200.0, 20.0),
+        (0.0, 200.0, 0.0),
+        (0.0, 0.0, 20.0),
+        (0.0, 0.0, 0.0),
+        desired_yaw_enu_rad=math.pi / 2.0,
+        vz_int=0.0,
+        dt=0.01,
+        max_speed=30.0,
+        terminal_stop=True,
+        max_lat_g=10.0,
+        kp_att_lead=0.0,
+    )
+    q_cmd_lead, _, _, a_lead, _, _ = compute_blackbird_so3_command(
+        (400.0, -200.0, 20.0),
+        (0.0, 200.0, 0.0),
+        (0.0, 0.0, 20.0),
+        (0.0, 0.0, 0.0),
+        desired_yaw_enu_rad=math.pi / 2.0,
+        vz_int=0.0,
+        dt=0.01,
+        max_speed=30.0,
+        terminal_stop=True,
+        max_lat_g=10.0,
+        q_now_ned_frd=q_cmd_bank,
+        kp_att_lead=8.5,
+    )
+    assert a_lead > a_nolead_ref + 1.0  # curvature lead adds > 1 deg at 8g / 200 m/s
+    r_bank = _quat_xyzw_to_mat(*quat_px4_hover_to_fuselage_flu_enu(q_cmd_lead))
+    assert r_bank[2][2] < 0.25  # banked > 75 deg instead of throttled to 78 deg * 0.65g
+
+    # 3) High-speed RETURN flare brake at 45 m/s must keep nose upright (+Z_fuse > 0.90) without inverted dive
+    q_flare, thr_flare, f_flare, _, _, aero_flare = compute_blackbird_so3_command(
+        (80.0, 0.0, 20.0),
+        (45.0, 0.0, 0.0),
+        (0.0, 0.0, 20.0),
+        (0.0, 0.0, 0.0),
+        desired_yaw_enu_rad=0.0,
+        vz_int=0.0,
+        dt=0.01,
+        max_speed=30.0,
+        terminal_stop=True,
+        max_lat_g=10.0,
+    )
+    assert not aero_flare
+    assert f_flare >= 25.0
+    assert thr_flare <= 0.40
+    r_flare = _quat_xyzw_to_mat(*quat_px4_hover_to_fuselage_flu_enu(q_flare))
+    # Nose (+X_fuse) must pitch upward (>= +70 deg above horizon), never flipping past vertical to dive
+    assert r_flare[2][0] > 0.90
+
+    # 4) Flare hysteresis latch prevents chattering back into aero bank on a +3 m/s gust (52 m/s <= 58 m/s)
+    _, _, _, _, _, aero_latched = compute_blackbird_so3_command(
+        (200.0, 0.0, 20.0),
+        (52.0, 0.0, 0.0),
+        (0.0, 0.0, 20.0),
+        (0.0, 0.0, 0.0),
+        desired_yaw_enu_rad=0.0,
+        vz_int=0.0,
+        dt=0.01,
+        max_speed=30.0,
+        terminal_stop=True,
+        max_lat_g=10.0,
+        flare_latched=True,
+    )
+    assert not aero_latched
+
+    # 5) Mild speed trim during TRACK_30 (27.5 -> 30 m/s Westward) must NOT trigger vertical airbrake
+    q_trk30, _, _, _, _, aero_trk30 = compute_blackbird_so3_command(
+        (-40.0, 0.0, 22.0),
+        (-27.5, 0.0, 0.5),
+        (-220.0, 0.0, 20.0),
+        (0.0, 0.0, 0.0),
+        desired_yaw_enu_rad=math.pi,
+        vz_int=0.0,
+        dt=0.01,
+        max_speed=30.0,
+        terminal_stop=True,
+        max_lat_g=6.0,
+    )
+    assert not aero_trk30
+    r_trk30 = _quat_xyzw_to_mat(*quat_px4_hover_to_fuselage_flu_enu(q_trk30))
+    assert r_trk30[2][0] < 0.70
+
+    # 6) Straight 200 m/s cruise above target altitude (z=24, vz=+2) keeps wings near level and pushes down gently via negative AoA
+    q_straight_hi, _, _, a_straight_hi, _, aero_straight_hi = compute_blackbird_so3_command(
+        (0.0, 2.0, 24.0),
+        (200.0, 0.0, 2.0),
+        (1200.0, 0.0, 20.0),
+        (0.0, 0.0, 0.0),
+        desired_yaw_enu_rad=0.0,
+        vz_int=0.0,
+        dt=0.01,
+        max_speed=200.0,
+        terminal_stop=False,
+        max_lat_g=10.0,
+    )
+    assert aero_straight_hi
+    r_straight_hi = _quat_xyzw_to_mat(*quat_px4_hover_to_fuselage_flu_enu(q_straight_hi))
+    assert r_straight_hi[2][2] > 0.85  # wings stay level (<30 deg bank) instead of +/-88 deg roll snap
+    assert a_straight_hi < 0.0
+
+    # 7) High-G banked turn while climbing above target (z=35, vz=+10) banks slightly past 90 deg to pull downward
+    q_overbank, _, _, _, _, aero_overbank = compute_blackbird_so3_command(
+        (330.0, 0.0, 35.0),
+        (180.0, 0.0, 10.0),
+        (0.0, 0.0, 20.0),
+        (0.0, 0.0, 0.0),
+        desired_yaw_enu_rad=math.pi,
+        vz_int=0.0,
+        dt=0.01,
+        max_speed=30.0,
+        terminal_stop=True,
+        max_lat_g=10.0,
+    )
+    assert aero_overbank
+    r_overbank = _quat_xyzw_to_mat(*quat_px4_hover_to_fuselage_flu_enu(q_overbank))
+    assert r_overbank[2][2] < -0.02  # dorsal Z tilts slightly negative to pull downward
+
+
+
+

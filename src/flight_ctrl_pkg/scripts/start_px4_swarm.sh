@@ -11,7 +11,8 @@ set -euo pipefail
 NUM_DRONES="${1:-1}"
 HEADLESS_MODE="${2:-1}"
 WITH_CAMERA="${3:-1}"
-VEHICLE_PROFILE="${4:-${VEHICLE_PROFILE:-}}"
+VEHICLE_PROFILE="${4:-${VEHICLE_PROFILE:-blackbird}}"
+GZ_GPU_ID="${GZ_GPU_ID:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -31,9 +32,15 @@ if [ -z "$UXRCE_BIN" ]; then
     exit 1
 fi
 
-if [ ! -f "$SCRIPT_DIR/px4-rc.params" ]; then
-    echo "WARN: 未在 $SCRIPT_DIR 找到 px4-rc.params，PX4 将使用默认参数。" >&2
+PARAM_FILE="$SCRIPT_DIR/px4-rc.params"
+if [ "$VEHICLE_PROFILE" = "blackbird" ] && [ -f "$SCRIPT_DIR/px4-blackbird.params" ]; then
+    PARAM_FILE="$SCRIPT_DIR/px4-blackbird.params"
+fi
+
+if [ ! -f "$PARAM_FILE" ]; then
+    echo "WARN: 未在 $SCRIPT_DIR 找到 $PARAM_FILE，PX4 将使用默认参数。" >&2
 else
+    echo "加载 PX4 参数文件: $PARAM_FILE"
     # PX4 v1.17+ rcS 移除 . px4-rc.params，改由 PX4_PARAM_* 环境变量注入；同时保留 PATH 兼容 v1.15.4
     while IFS= read -r _pline; do
         _pline="${_pline%%#*}"
@@ -42,7 +49,7 @@ else
         if [ "${1:-}" = "param" ] && [ "${2:-}" = "set" ] && [ -n "${3:-}" ] && [ -n "${4:-}" ]; then
             export "PX4_PARAM_${3}=${4}"
         fi
-    done < "$SCRIPT_DIR/px4-rc.params"
+    done < "$PARAM_FILE"
 fi
 
 WORLD_FILE="$PKG_ROOT/sim/worlds/moving_target_arena.sdf"
@@ -52,8 +59,8 @@ export PX4_GZ_WORLDS="${PX4_GZ_WORLDS:-$PX4_AUTOPILOT_DIR/Tools/simulation/gz/wo
 
 export GZ_SIM_RESOURCE_PATH="${MODEL_DIR}:${PX4_GZ_MODELS}:${PX4_GZ_WORLDS}:${GZ_SIM_RESOURCE_PATH:-}"
 export PATH="${SCRIPT_DIR}:${PATH}"
-if [ -f "$SCRIPT_DIR/px4-rc.params" ]; then
-    export PX4_RC_PARAMS_POST="$SCRIPT_DIR/px4-rc.params"
+if [ -f "$PARAM_FILE" ]; then
+    export PX4_RC_PARAMS_POST="$PARAM_FILE"
 fi
 
 PIDS=()
@@ -73,17 +80,19 @@ echo "[1/4] 启动 MicroXRCEAgent (UDP 8888): $UXRCE_BIN"
 PIDS+=($!)
 sleep 1
 
-# 2. 启动 Gazebo Harmonic 世界（无头模式下显式解除 DISPLAY；若存在 NVIDIA EGL 则绑定硬件加速）
-echo "[2/4] 启动 Gazebo moving_target_arena (HEADLESS=${HEADLESS_MODE})..."
+# 2. 启动 Gazebo Harmonic 世界（无头模式下显式解除 DISPLAY；若存在 NVIDIA EGL 则绑定硬件加速与可选 GZ_GPU_ID）
+echo "[2/4] 启动 Gazebo moving_target_arena (HEADLESS=${HEADLESS_MODE}, GZ_GPU_ID=${GZ_GPU_ID:-auto})..."
+GZ_ENV=()
+if [ -n "$GZ_GPU_ID" ]; then
+    GZ_ENV+=(CUDA_VISIBLE_DEVICES="$GZ_GPU_ID")
+fi
 if [ "$HEADLESS_MODE" = "1" ]; then
     if [ -f /usr/share/glvnd/egl_vendor.d/10_nvidia.json ]; then
-        env -u DISPLAY __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json \
-            gz sim -r -s "$WORLD_FILE" &
-    else
-        env -u DISPLAY gz sim -r -s "$WORLD_FILE" &
+        GZ_ENV+=(__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json)
     fi
+    env -u DISPLAY "${GZ_ENV[@]}" gz sim -r -s "$WORLD_FILE" &
 else
-    gz sim -r "$WORLD_FILE" &
+    env "${GZ_ENV[@]}" gz sim -r "$WORLD_FILE" &
 fi
 PIDS+=($!)
 # 等待 Gazebo 世界就绪再生成无人机模型
@@ -95,7 +104,7 @@ for _w in $(seq 1 30); do
 done
 
 # 3. 通过 GZ_SIM_RESOURCE_PATH 在 Gazebo 中生成机型，并启动 PX4 SITL 挂载实例（兼容 v1.15/v1.17/main 且不修改 PX4 源码树）
-if [ -n "$VEHICLE_PROFILE" ]; then
+if [ -n "$VEHICLE_PROFILE" ] && [ "$VEHICLE_PROFILE" != "auto" ]; then
     MODEL_RES_NAME="$VEHICLE_PROFILE"
     SIM_MODEL="gz_${VEHICLE_PROFILE}"
 elif [ "$WITH_CAMERA" = "1" ]; then
@@ -109,10 +118,15 @@ else
     MODEL_RES_NAME="x500"
 fi
 
+SPAWN_Z="0.5"
+if [ "$MODEL_RES_NAME" = "blackbird" ]; then
+    SPAWN_Z="0.25"
+fi
+
 if [ -n "${POSE_STEP:-}" ]; then
-    POSES=("0,0,0.5,0,0,0" "0,${POSE_STEP},0.5,0,0,0" "0,$((POSE_STEP * 2)),0.5,0,0,0")
+    POSES=("0,0,${SPAWN_Z},0,0,0" "0,${POSE_STEP},${SPAWN_Z},0,0,0" "0,$((POSE_STEP * 2)),${SPAWN_Z},0,0,0")
 else
-    POSES=("0,0,0.5,0,0,0" "0,3,0.5,0,0,0" "0,6,0.5,0,0,0")
+    POSES=("0,0,${SPAWN_Z},0,0,0" "0,3,${SPAWN_Z},0,0,0" "0,6,${SPAWN_Z},0,0,0")
 fi
 
 echo "[3/4] 启动 ${NUM_DRONES} 架 PX4 SITL (${SIM_MODEL})..."

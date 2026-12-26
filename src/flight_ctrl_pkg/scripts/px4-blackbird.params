@@ -1,0 +1,103 @@
+#!/bin/sh
+# 黑鸟 (+X 前拉尾座高速拦截机) PX4 专属参数集（配合 CA_AIRFRAME=0 混控与黑鸟物理 SDF）
+# 物理参数对照：m=3.0kg, T_max=117.72N (T/W=4.0), S=0.08m^2, CLa=3.2, CdA0=0.0025
+
+# -------------------- 1. 失控保护与大场地地理围栏 --------------------
+param set NAV_DLL_ACT 0
+param set COM_OBL_RC_ACT 3
+param set COM_OF_LOSS_T 0.5
+param set COM_LOW_BAT_ACT 2
+param set GF_ACTION 2
+param set GF_SOURCE 0
+param set GF_MAX_HOR_DIST 1500.0
+param set GF_MAX_VER_DIST 75.0
+param set RTL_RETURN_ALT 25.0
+param set RTL_DESCEND_ALT 8.0
+param set RTL_LAND_DELAY 0.0
+param set MPC_LAND_SPEED 1.2
+param set MPC_LAND_ALT2 3.0
+
+# -------------------- 2. 四旋翼控制分配几何与线性推力标定 --------------------
+param set CA_AIRFRAME 0
+param set CA_ROTOR_COUNT 4
+param set CA_ROTOR0_PX 0.12
+param set CA_ROTOR0_PY 0.12
+param set CA_ROTOR0_KM 0.03
+param set CA_ROTOR1_PX -0.12
+param set CA_ROTOR1_PY -0.12
+param set CA_ROTOR1_KM 0.03
+param set CA_ROTOR2_PX 0.12
+param set CA_ROTOR2_PY -0.12
+param set CA_ROTOR2_KM -0.03
+param set CA_ROTOR3_PX -0.12
+param set CA_ROTOR3_PY 0.12
+param set CA_ROTOR3_KM -0.03
+param set SIM_GZ_EC_MIN1 20
+param set SIM_GZ_EC_MIN2 20
+param set SIM_GZ_EC_MIN3 20
+param set SIM_GZ_EC_MIN4 20
+param set SIM_GZ_EC_MAX1 2000
+param set SIM_GZ_EC_MAX2 2000
+param set SIM_GZ_EC_MAX3 2000
+param set SIM_GZ_EC_MAX4 2000
+# THR_MDL_FAC=1.0 使 PX4 归一化推力与电机 F = k*w^2 呈严格线性关系 (hover = 0.25)
+param set THR_MDL_FAC 1.0
+param set MPC_THR_HOVER 0.25
+param set MPC_THR_MIN 0.03
+param set MPC_THR_MAX 0.98
+# 尾座构型机头滚转对应 PX4 偏航轴，必须禁用摇杆解锁手势并启用 MC_AIRMODE=2 (Roll/Pitch/Yaw) 保持低油门横滚裕度
+param set MAN_ARM_GESTURE 0
+param set MC_AIRMODE 2
+param set SIM_GZ_EN_ASPD 0
+# PX4 默认 EKF2_VEL_LIM=100 会截断 100m/s 以上状态并拒收 GPS，必须放宽至 300 m/s；
+# Gazebo navsat 无硬件 110ms 延迟，设 EKF2_GPS_DELAY=10ms 消除高机动 3.8g 下俯仰与加速度零偏估计漂移
+param set EKF2_VEL_LIM 300.0
+param set EKF2_GPS_DELAY 10.0
+
+# -------------------- 3. 姿态环 / 角速率环高机动参数 --------------------
+# 4*Tmax=117.7N 且 Izz=0.024 惯量偏小，需关闭 2Hz 偏航低通(MC_YAW_TQ_CUTOFF=0) 并降偏航增益以防 3Hz 滚转自振
+param set MC_ROLL_P 8.5
+param set MC_PITCH_P 8.5
+param set MC_YAW_P 2.8
+param set MC_ROLLRATE_MAX 450.0
+param set MC_PITCHRATE_MAX 450.0
+param set MC_YAWRATE_MAX 360.0
+param set MC_ROLLRATE_P 0.12
+param set MC_ROLLRATE_I 0.25
+param set MC_ROLLRATE_D 0.0025
+param set MC_PITCHRATE_P 0.12
+param set MC_PITCHRATE_I 0.25
+param set MC_PITCHRATE_D 0.0025
+param set MC_YAWRATE_P 0.08
+param set MC_YAWRATE_I 0.04
+param set MC_YAWRATE_D 0.0015
+param set MC_YAW_TQ_CUTOFF 0.0
+
+# -------------------- 4. 低速 MC / 起飞 / 降落 / RTL 保护限幅 --------------------
+param set MPC_TILTMAX_AIR 75.0
+param set MPC_TILTMAX_LND 12.0
+param set MPC_XY_P 1.4
+param set MPC_Z_P 1.4
+param set MPC_XY_VEL_MAX 30.0
+param set MPC_XY_CRUISE 18.0
+param set MPC_Z_VEL_MAX_UP 8.0
+param set MPC_Z_VEL_MAX_DN 5.0
+param set MPC_ACC_HOR 15.0
+param set MPC_ACC_HOR_MAX 20.0
+param set MPC_JERK_AUTO 30.0
+param set MPC_XY_TRAJ_P 0.9
+
+# -------------------- 5. 关闭 PX4 原生 Gazebo 舵机覆盖（云台由桥接四元数直接驱动） --------------------
+param set MNT_MODE_IN 0
+param set MNT_MODE_OUT 0
+param set SIM_GZ_SV_FUNC1 0
+param set SIM_GZ_SV_FUNC2 0
+param set SIM_GZ_SV_FUNC3 0
+
+# -------------------- 6. 14S 高倍率电池模型 --------------------
+param set SIM_BAT_ENABLE 1
+param set SIM_BAT_DRAIN 600.0
+param set SIM_BAT_MIN_PCT 10.0
+param set BAT1_N_CELLS 14
+param set BAT1_V_CHARGED 4.20
+param set BAT1_V_EMPTY 3.30

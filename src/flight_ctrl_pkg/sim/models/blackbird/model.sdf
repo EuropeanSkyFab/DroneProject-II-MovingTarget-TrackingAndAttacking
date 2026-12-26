@@ -1,0 +1,480 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sdf version="1.9">
+  <model name="blackbird">
+    <!-- PX4 MC hover base_link: +Z_base = nose thrust (+X_mesh), -X_base = dorsal (+Z_mesh), +Y_base = left (+Y_mesh) -->
+    <link name="base_link">
+      <pose>0 0 0.23 0 0 0</pose>
+      <inertial>
+        <pose>0 0 0 0 0 0</pose>
+        <mass>3.0</mass>
+        <inertia>
+          <ixx>0.045</ixx>
+          <ixy>0</ixy>
+          <ixz>0</ixz>
+          <iyy>0.045</iyy>
+          <iyz>0</iyz>
+          <izz>0.024</izz>
+        </inertia>
+      </inertial>
+
+      <collision name="base_link_collision">
+        <pose>0 0 -0.02 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.26 0.26 0.37</size>
+          </box>
+        </geometry>
+        <surface>
+          <contact>
+            <ode>
+              <min_depth>0.001</min_depth>
+              <max_vel>2.0</max_vel>
+            </ode>
+          </contact>
+          <friction>
+            <ode />
+          </friction>
+        </surface>
+      </collision>
+
+      <visual name="blackbird_body_visual">
+        <pose>0 0 0 0 -1.57079633 0</pose>
+        <geometry>
+          <mesh>
+            <scale>1 1 1</scale>
+            <uri>model://blackbird/meshes/blackbird_body.dae</uri>
+          </mesh>
+        </geometry>
+      </visual>
+
+      <gravity>1</gravity>
+      <velocity_decay />
+      <self_collide>0</self_collide>
+
+      <sensor name="air_pressure_sensor" type="air_pressure">
+        <gz_frame_id>base_link</gz_frame_id>
+        <always_on>1</always_on>
+        <update_rate>50</update_rate>
+        <air_pressure>
+          <pressure>
+            <noise type="gaussian">
+              <mean>0</mean>
+              <stddev>3</stddev>
+            </noise>
+          </pressure>
+        </air_pressure>
+      </sensor>
+
+      <sensor name="magnetometer_sensor" type="magnetometer">
+        <gz_frame_id>base_link</gz_frame_id>
+        <always_on>1</always_on>
+        <update_rate>100</update_rate>
+        <magnetometer>
+          <x><noise type="gaussian"><stddev>0.0001</stddev></noise></x>
+          <y><noise type="gaussian"><stddev>0.0001</stddev></noise></y>
+          <z><noise type="gaussian"><stddev>0.0001</stddev></noise></z>
+        </magnetometer>
+      </sensor>
+
+      <sensor name="imu_sensor" type="imu">
+        <gz_frame_id>base_link</gz_frame_id>
+        <always_on>1</always_on>
+        <update_rate>250</update_rate>
+        <imu>
+          <angular_velocity>
+            <x><noise type="gaussian"><mean>0.0</mean><stddev>0.0003394</stddev></noise></x>
+            <y><noise type="gaussian"><mean>0.0</mean><stddev>0.0003394</stddev></noise></y>
+            <z><noise type="gaussian"><mean>0.0</mean><stddev>0.0003394</stddev></noise></z>
+          </angular_velocity>
+          <linear_acceleration>
+            <x><noise type="gaussian"><mean>0.0</mean><stddev>0.004</stddev></noise></x>
+            <y><noise type="gaussian"><mean>0.0</mean><stddev>0.004</stddev></noise></y>
+            <z><noise type="gaussian"><mean>0.0</mean><stddev>0.004</stddev></noise></z>
+          </linear_acceleration>
+        </imu>
+      </sensor>
+
+      <sensor name="navsat_sensor" type="navsat">
+        <gz_frame_id>base_link</gz_frame_id>
+        <always_on>1</always_on>
+        <update_rate>30</update_rate>
+      </sensor>
+    </link>
+
+    <!-- Rotor 0: FRD (+0.12, +0.12), CCW -> FLU (+0.12, -0.12, -0.055) -->
+    <link name="rotor_0">
+      <pose relative_to="base_link">0.12 -0.12 -0.055 0 0 0</pose>
+      <inertial>
+        <mass>0.008</mass>
+        <inertia>
+          <ixx>1.0e-06</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>8.0e-06</iyy><iyz>0</iyz>
+          <izz>8.0e-06</izz>
+        </inertia>
+      </inertial>
+      <visual name="rotor_0_visual">
+        <pose>0 0 0 0 -1.57079633 0</pose>
+        <geometry>
+          <mesh><scale>1 1 1</scale><uri>model://blackbird/meshes/blackbird_prop.dae</uri></mesh>
+        </geometry>
+      </visual>
+      <gravity>1</gravity>
+      <velocity_decay />
+      <self_collide>0</self_collide>
+    </link>
+    <joint name="rotor_0_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>rotor_0</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit><lower>-1e+16</lower><upper>1e+16</upper></limit>
+        <dynamics><spring_reference>0</spring_reference><spring_stiffness>0</spring_stiffness></dynamics>
+      </axis>
+    </joint>
+
+    <!-- Rotor 1: FRD (-0.12, -0.12), CCW -> FLU (-0.12, +0.12, -0.055) -->
+    <link name="rotor_1">
+      <pose relative_to="base_link">-0.12 0.12 -0.055 0 0 0</pose>
+      <inertial>
+        <mass>0.008</mass>
+        <inertia>
+          <ixx>1.0e-06</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>8.0e-06</iyy><iyz>0</iyz>
+          <izz>8.0e-06</izz>
+        </inertia>
+      </inertial>
+      <visual name="rotor_1_visual">
+        <pose>0 0 0 0 -1.57079633 0</pose>
+        <geometry>
+          <mesh><scale>1 1 1</scale><uri>model://blackbird/meshes/blackbird_prop.dae</uri></mesh>
+        </geometry>
+      </visual>
+      <gravity>1</gravity>
+      <velocity_decay />
+      <self_collide>0</self_collide>
+    </link>
+    <joint name="rotor_1_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>rotor_1</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit><lower>-1e+16</lower><upper>1e+16</upper></limit>
+        <dynamics><spring_reference>0</spring_reference><spring_stiffness>0</spring_stiffness></dynamics>
+      </axis>
+    </joint>
+
+    <!-- Rotor 2: FRD (+0.12, -0.12), CW -> FLU (+0.12, +0.12, -0.055) -->
+    <link name="rotor_2">
+      <pose relative_to="base_link">0.12 0.12 -0.055 0 0 0</pose>
+      <inertial>
+        <mass>0.008</mass>
+        <inertia>
+          <ixx>1.0e-06</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>8.0e-06</iyy><iyz>0</iyz>
+          <izz>8.0e-06</izz>
+        </inertia>
+      </inertial>
+      <visual name="rotor_2_visual">
+        <pose>0 0 0 0 -1.57079633 0</pose>
+        <geometry>
+          <mesh><scale>1 1 1</scale><uri>model://blackbird/meshes/blackbird_prop.dae</uri></mesh>
+        </geometry>
+      </visual>
+      <gravity>1</gravity>
+      <velocity_decay />
+      <self_collide>0</self_collide>
+    </link>
+    <joint name="rotor_2_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>rotor_2</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit><lower>-1e+16</lower><upper>1e+16</upper></limit>
+        <dynamics><spring_reference>0</spring_reference><spring_stiffness>0</spring_stiffness></dynamics>
+      </axis>
+    </joint>
+
+    <!-- Rotor 3: FRD (-0.12, +0.12), CW -> FLU (-0.12, -0.12, -0.055) -->
+    <link name="rotor_3">
+      <pose relative_to="base_link">-0.12 -0.12 -0.055 0 0 0</pose>
+      <inertial>
+        <mass>0.008</mass>
+        <inertia>
+          <ixx>1.0e-06</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>8.0e-06</iyy><iyz>0</iyz>
+          <izz>8.0e-06</izz>
+        </inertia>
+      </inertial>
+      <visual name="rotor_3_visual">
+        <pose>0 0 0 0 -1.57079633 0</pose>
+        <geometry>
+          <mesh><scale>1 1 1</scale><uri>model://blackbird/meshes/blackbird_prop.dae</uri></mesh>
+        </geometry>
+      </visual>
+      <gravity>1</gravity>
+      <velocity_decay />
+      <self_collide>0</self_collide>
+    </link>
+    <joint name="rotor_3_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>rotor_3</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit><lower>-1e+16</lower><upper>1e+16</upper></limit>
+        <dynamics><spring_reference>0</spring_reference><spring_stiffness>0</spring_stiffness></dynamics>
+      </axis>
+    </joint>
+
+    <!-- Blackbird Aerodynamics: S=0.08, CLa=3.2, CdA0=0.0025 (CD0=0.03125), k=0.15 (AR=2.122, eff=1.0), CYb=-3.2 -->
+    <plugin filename="gz-sim-advanced-lift-drag-system" name="gz::sim::systems::AdvancedLiftDrag">
+      <a0>0.0</a0>
+      <CL0>0.0</CL0>
+      <AR>2.122</AR>
+      <eff>1.0</eff>
+      <CLa>3.2</CLa>
+      <CD0>0.03125</CD0>
+      <Cem0>0.0</Cem0>
+      <Cema>0.0</Cema>
+      <CYb>-3.2</CYb>
+      <Cellb>0.0</Cellb>
+      <Cenb>0.0</Cenb>
+      <CDp>0.0</CDp>
+      <CYp>0.0</CYp>
+      <CLp>0.0</CLp>
+      <Cellp>-0.25</Cellp>
+      <Cemp>0.0</Cemp>
+      <Cenp>0.0</Cenp>
+      <CDq>0.0</CDq>
+      <CYq>0.0</CYq>
+      <CLq>0.0</CLq>
+      <Cellq>0.0</Cellq>
+      <Cemq>-0.5</Cemq>
+      <Cenq>0.0</Cenq>
+      <CDr>0.0</CDr>
+      <CYr>0.0</CYr>
+      <CLr>0.0</CLr>
+      <Cellr>0.0</Cellr>
+      <Cemr>0.0</Cemr>
+      <Cenr>-0.5</Cenr>
+      <alpha_stall>0.384</alpha_stall>
+      <CLa_stall>-2.5</CLa_stall>
+      <CDa_stall>-0.9</CDa_stall>
+      <Cema_stall>0.0</Cema_stall>
+      <ref_pt>0.0 0.0 0.0</ref_pt>
+      <area>0.08</area>
+      <mac>0.20</mac>
+      <air_density>1.225</air_density>
+      <forward>0 0 1</forward>
+      <upward>-1 0 0</upward>
+      <link_name>base_link</link_name>
+      <num_ctrl_surfaces>0</num_ctrl_surfaces>
+    </plugin>
+
+    <!-- Puller Motors (total T_max = 4 * 29.43 = 117.72 N @ 2000 rad/s, T/W = 4.0) -->
+    <plugin filename="gz-sim-multicopter-motor-model-system" name="gz::sim::systems::MulticopterMotorModel">
+      <jointName>rotor_0_joint</jointName>
+      <linkName>rotor_0</linkName>
+      <turningDirection>ccw</turningDirection>
+      <timeConstantUp>0.0125</timeConstantUp>
+      <timeConstantDown>0.020</timeConstantDown>
+      <maxRotVelocity>2000</maxRotVelocity>
+      <motorConstant>7.3575e-06</motorConstant>
+      <momentConstant>0.03</momentConstant>
+      <commandSubTopic>command/motor_speed</commandSubTopic>
+      <motorNumber>0</motorNumber>
+      <rotorDragCoefficient>1.0e-05</rotorDragCoefficient>
+      <rollingMomentCoefficient>1e-06</rollingMomentCoefficient>
+      <rotorVelocitySlowdownSim>5</rotorVelocitySlowdownSim>
+      <motorType>velocity</motorType>
+    </plugin>
+    <plugin filename="gz-sim-multicopter-motor-model-system" name="gz::sim::systems::MulticopterMotorModel">
+      <jointName>rotor_1_joint</jointName>
+      <linkName>rotor_1</linkName>
+      <turningDirection>ccw</turningDirection>
+      <timeConstantUp>0.0125</timeConstantUp>
+      <timeConstantDown>0.020</timeConstantDown>
+      <maxRotVelocity>2000</maxRotVelocity>
+      <motorConstant>7.3575e-06</motorConstant>
+      <momentConstant>0.03</momentConstant>
+      <commandSubTopic>command/motor_speed</commandSubTopic>
+      <motorNumber>1</motorNumber>
+      <rotorDragCoefficient>1.0e-05</rotorDragCoefficient>
+      <rollingMomentCoefficient>1e-06</rollingMomentCoefficient>
+      <rotorVelocitySlowdownSim>5</rotorVelocitySlowdownSim>
+      <motorType>velocity</motorType>
+    </plugin>
+    <plugin filename="gz-sim-multicopter-motor-model-system" name="gz::sim::systems::MulticopterMotorModel">
+      <jointName>rotor_2_joint</jointName>
+      <linkName>rotor_2</linkName>
+      <turningDirection>cw</turningDirection>
+      <timeConstantUp>0.0125</timeConstantUp>
+      <timeConstantDown>0.020</timeConstantDown>
+      <maxRotVelocity>2000</maxRotVelocity>
+      <motorConstant>7.3575e-06</motorConstant>
+      <momentConstant>0.03</momentConstant>
+      <commandSubTopic>command/motor_speed</commandSubTopic>
+      <motorNumber>2</motorNumber>
+      <rotorDragCoefficient>1.0e-05</rotorDragCoefficient>
+      <rollingMomentCoefficient>1e-06</rollingMomentCoefficient>
+      <rotorVelocitySlowdownSim>5</rotorVelocitySlowdownSim>
+      <motorType>velocity</motorType>
+    </plugin>
+    <plugin filename="gz-sim-multicopter-motor-model-system" name="gz::sim::systems::MulticopterMotorModel">
+      <jointName>rotor_3_joint</jointName>
+      <linkName>rotor_3</linkName>
+      <turningDirection>cw</turningDirection>
+      <timeConstantUp>0.0125</timeConstantUp>
+      <timeConstantDown>0.020</timeConstantDown>
+      <maxRotVelocity>2000</maxRotVelocity>
+      <motorConstant>7.3575e-06</motorConstant>
+      <momentConstant>0.03</momentConstant>
+      <commandSubTopic>command/motor_speed</commandSubTopic>
+      <motorNumber>3</motorNumber>
+      <rotorDragCoefficient>1.0e-05</rotorDragCoefficient>
+      <rollingMomentCoefficient>1e-06</rollingMomentCoefficient>
+      <rotorVelocitySlowdownSim>5</rotorVelocitySlowdownSim>
+      <motorType>velocity</motorType>
+    </plugin>
+
+    <!-- 1. 前向全向相机 omni_0（与黑鸟机头 +X_mesh 同向） -->
+    <link name="omni_0_link">
+      <pose relative_to="base_link">0.0 0.0 0.16 0 -1.57079633 0</pose>
+      <inertial>
+        <mass>0.01</mass>
+        <inertia><ixx>5e-6</ixx><ixy>0</ixy><ixz>0</ixz><iyy>5e-6</iyy><iyz>0</iyz><izz>5e-6</izz></inertia>
+      </inertial>
+      <sensor name="omni_0" type="wideanglecamera">
+        <pose>0 0 0 0 0 0</pose>
+        <camera>
+          <horizontal_fov>3.14159265</horizontal_fov>
+          <image><width>480</width><height>480</height><format>R8G8B8</format></image>
+          <clip><near>0.1</near><far>3500</far></clip>
+          <lens><type>equidistant</type><scale_to_hfov>true</scale_to_hfov><cutoff_angle>1.57079633</cutoff_angle></lens>
+        </camera>
+        <always_on>1</always_on>
+        <update_rate>10</update_rate>
+        <visualize>false</visualize>
+      </sensor>
+    </link>
+    <joint name="Omni0Joint" type="fixed">
+      <parent>base_link</parent>
+      <child>omni_0_link</child>
+    </joint>
+
+    <!-- 2. 后向全向相机 omni_1（与黑鸟机尾 -X_mesh 同向） -->
+    <link name="omni_1_link">
+      <pose relative_to="base_link">0.0 0.0 -0.16 3.14159265 1.57079633 0</pose>
+      <inertial>
+        <mass>0.01</mass>
+        <inertia><ixx>5e-6</ixx><ixy>0</ixy><ixz>0</ixz><iyy>5e-6</iyy><iyz>0</iyz><izz>5e-6</izz></inertia>
+      </inertial>
+      <sensor name="omni_1" type="wideanglecamera">
+        <pose>0 0 0 0 0 0</pose>
+        <camera>
+          <horizontal_fov>3.14159265</horizontal_fov>
+          <image><width>480</width><height>480</height><format>R8G8B8</format></image>
+          <clip><near>0.1</near><far>3500</far></clip>
+          <lens><type>equidistant</type><scale_to_hfov>true</scale_to_hfov><cutoff_angle>1.57079633</cutoff_angle></lens>
+        </camera>
+        <always_on>1</always_on>
+        <update_rate>10</update_rate>
+        <visualize>false</visualize>
+      </sensor>
+    </link>
+    <joint name="Omni1Joint" type="fixed">
+      <parent>base_link</parent>
+      <child>omni_1_link</child>
+    </joint>
+
+    <!-- 3. 机身前向三轴云台与高精识别相机 camera_high（支持垂直悬停与 200 m/s 水平巡航） -->
+    <link name="gimbal_yaw_link">
+      <pose relative_to="base_link">0.09 0.0 0.08 0 -1.57079633 0</pose>
+      <inertial>
+        <mass>0.005</mass>
+        <inertia><ixx>5e-6</ixx><ixy>0</ixy><ixz>0</ixz><iyy>5e-6</iyy><iyz>0</iyz><izz>5e-6</izz></inertia>
+      </inertial>
+    </link>
+    <joint name="servo_1" type="revolute">
+      <parent>base_link</parent>
+      <child>gimbal_yaw_link</child>
+      <pose relative_to="gimbal_yaw_link">0 0 0 0 0 0</pose>
+      <axis>
+        <xyz>0 0 -1</xyz>
+        <limit><lower>-3.14159</lower><upper>3.14159</upper><effort>2.0</effort><velocity>10.0</velocity></limit>
+        <dynamics><damping>0.04</damping><friction>0.0</friction></dynamics>
+      </axis>
+    </joint>
+
+    <link name="gimbal_roll_link">
+      <pose relative_to="gimbal_yaw_link">0 0 0 0 0 0</pose>
+      <inertial>
+        <mass>0.005</mass>
+        <inertia><ixx>5e-6</ixx><ixy>0</ixy><ixz>0</ixz><iyy>5e-6</iyy><iyz>0</iyz><izz>5e-6</izz></inertia>
+      </inertial>
+    </link>
+    <joint name="servo_2" type="revolute">
+      <parent>gimbal_yaw_link</parent>
+      <child>gimbal_roll_link</child>
+      <pose relative_to="gimbal_roll_link">0 0 0 0 0 0</pose>
+      <axis>
+        <xyz>1 0 0</xyz>
+        <limit><lower>-1.5708</lower><upper>1.5708</upper><effort>2.0</effort><velocity>10.0</velocity></limit>
+        <dynamics><damping>0.04</damping><friction>0.0</friction></dynamics>
+      </axis>
+    </joint>
+
+    <link name="gimbal_pitch_link">
+      <pose relative_to="gimbal_roll_link">0 0 0 0 0 0</pose>
+      <inertial>
+        <mass>0.005</mass>
+        <inertia><ixx>5e-6</ixx><ixy>0</ixy><ixz>0</ixz><iyy>5e-6</iyy><iyz>0</iyz><izz>5e-6</izz></inertia>
+      </inertial>
+      <visual name="gimbal_pod_sphere">
+        <geometry><sphere><radius>0.022</radius></sphere></geometry>
+        <material><ambient>0.12 0.14 0.16 1</ambient><diffuse>0.22 0.25 0.30 1</diffuse></material>
+      </visual>
+      <sensor name="camera_high" type="camera">
+        <pose>0.026 0 0 0 0 0</pose>
+        <camera>
+          <horizontal_fov>0.82</horizontal_fov>
+          <image><width>1280</width><height>720</height><format>R8G8B8</format></image>
+          <clip><near>0.1</near><far>3500</far></clip>
+        </camera>
+        <always_on>1</always_on>
+        <update_rate>15</update_rate>
+        <visualize>false</visualize>
+      </sensor>
+    </link>
+    <joint name="servo_0" type="revolute">
+      <parent>gimbal_roll_link</parent>
+      <child>gimbal_pitch_link</child>
+      <pose relative_to="gimbal_pitch_link">0 0 0 0 0 0</pose>
+      <axis>
+        <xyz>0 -1 0</xyz>
+        <limit><lower>-2.55</lower><upper>1.05</upper><effort>2.0</effort><velocity>10.0</velocity></limit>
+        <dynamics><damping>0.04</damping><friction>0.0</friction></dynamics>
+      </axis>
+    </joint>
+
+    <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+      <joint_name>servo_0</joint_name>
+      <sub_topic>gimbal_pitch</sub_topic>
+      <p_gain>1.5</p_gain>
+      <d_gain>0.03</d_gain>
+    </plugin>
+    <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+      <joint_name>servo_1</joint_name>
+      <sub_topic>gimbal_yaw</sub_topic>
+      <p_gain>1.5</p_gain>
+      <d_gain>0.03</d_gain>
+    </plugin>
+    <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+      <joint_name>servo_2</joint_name>
+      <sub_topic>gimbal_roll</sub_topic>
+      <p_gain>1.5</p_gain>
+      <d_gain>0.03</d_gain>
+    </plugin>
+
+    <static>0</static>
+  </model>
+</sdf>
