@@ -1,0 +1,155 @@
+diff --git a/src/modules/mc_pos_control/multicopter_altitude_mode_params.c b/src/modules/mc_pos_control/multicopter_altitude_mode_params.c
+index 4f617d00..64e5ee95 100644
+--- a/src/modules/mc_pos_control/multicopter_altitude_mode_params.c
++++ b/src/modules/mc_pos_control/multicopter_altitude_mode_params.c
+@@ -36,7 +36,7 @@
+  *
+  * @unit m/s^2
+  * @min 2
+- * @max 15
++ * @max 80
+  * @decimal 1
+  * @increment 1
+  * @group Multicopter Position Control
+@@ -48,7 +48,7 @@ PARAM_DEFINE_FLOAT(MPC_ACC_UP_MAX, 4.f);
+  *
+  * @unit m/s^2
+  * @min 2
+- * @max 15
++ * @max 50
+  * @decimal 1
+  * @increment 1
+  * @group Multicopter Position Control
+diff --git a/src/modules/mc_pos_control/multicopter_autonomous_params.c b/src/modules/mc_pos_control/multicopter_autonomous_params.c
+index 4237c02a..43bd37d7 100644
+--- a/src/modules/mc_pos_control/multicopter_autonomous_params.c
++++ b/src/modules/mc_pos_control/multicopter_autonomous_params.c
+@@ -38,7 +38,7 @@
+  *
+  * @unit m/s
+  * @min 3
+- * @max 20
++ * @max 250
+  * @decimal 0
+  * @increment 1
+  * @group Multicopter Position Control
+@@ -52,7 +52,7 @@ PARAM_DEFINE_FLOAT(MPC_XY_CRUISE, 5.f);
+  *
+  * @unit m/s
+  * @min 0.5
+- * @max 8
++ * @max 50
+  * @decimal 1
+  * @increment 0.5
+  * @group Multicopter Position Control
+@@ -66,7 +66,7 @@ PARAM_DEFINE_FLOAT(MPC_Z_V_AUTO_UP, 3.f);
+  *
+  * @unit m/s
+  * @min 0.5
+- * @max 4
++ * @max 25
+  * @decimal 1
+  * @increment 0.5
+  * @group Multicopter Position Control
+@@ -80,7 +80,7 @@ PARAM_DEFINE_FLOAT(MPC_Z_V_AUTO_DN, 1.5f);
+  *
+  * @unit m/s^2
+  * @min 2
+- * @max 15
++ * @max 100
+  * @decimal 1
+  * @increment 1
+  * @group Multicopter Position Control
+diff --git a/src/modules/mc_pos_control/multicopter_position_control_limits_params.c b/src/modules/mc_pos_control/multicopter_position_control_limits_params.c
+index 8307b82d..66a56742 100644
+--- a/src/modules/mc_pos_control/multicopter_position_control_limits_params.c
++++ b/src/modules/mc_pos_control/multicopter_position_control_limits_params.c
+@@ -39,7 +39,7 @@
+  *
+  * @unit m/s
+  * @min 0
+- * @max 20
++ * @max 250
+  * @decimal 1
+  * @increment 1
+  * @group Multicopter Position Control
+@@ -56,7 +56,7 @@ PARAM_DEFINE_FLOAT(MPC_XY_VEL_MAX, 12.f);
+  *
+  * @unit m/s
+  * @min 0.5
+- * @max 8
++ * @max 50
+  * @increment 0.1
+  * @decimal 1
+  * @group Multicopter Position Control
+@@ -73,7 +73,7 @@ PARAM_DEFINE_FLOAT(MPC_Z_VEL_MAX_UP, 3.f);
+  *
+  * @unit m/s
+  * @min 0.5
+- * @max 4
++ * @max 25
+  * @increment 0.1
+  * @decimal 1
+  * @group Multicopter Position Control
+diff --git a/src/modules/mc_pos_control/multicopter_position_mode_params.c b/src/modules/mc_pos_control/multicopter_position_mode_params.c
+index 97c905f8..4f9f6bc6 100644
+--- a/src/modules/mc_pos_control/multicopter_position_mode_params.c
++++ b/src/modules/mc_pos_control/multicopter_position_mode_params.c
+@@ -58,7 +58,7 @@ PARAM_DEFINE_INT32(MPC_POS_MODE, 4);
+  *
+  * @unit m/s
+  * @min 3
+- * @max 20
++ * @max 250
+  * @increment 1
+  * @decimal 1
+  * @group Multicopter Position Control
+@@ -73,7 +73,7 @@ PARAM_DEFINE_FLOAT(MPC_VEL_MANUAL, 10.f);
+  *
+  * @unit m/s
+  * @min -1
+- * @max 20
++ * @max 250
+  * @increment 1
+  * @decimal 1
+  * @group Multicopter Position Control
+@@ -88,7 +88,7 @@ PARAM_DEFINE_FLOAT(MPC_VEL_MAN_SIDE, -1.f);
+  *
+  * @unit m/s
+  * @min -1
+- * @max 20
++ * @max 250
+  * @increment 1
+  * @decimal 1
+  * @group Multicopter Position Control
+@@ -104,7 +104,7 @@ PARAM_DEFINE_FLOAT(MPC_VEL_MAN_BACK, -1.f);
+  *
+  * @unit m/s^2
+  * @min 2
+- * @max 15
++ * @max 100
+  * @increment 1
+  * @decimal 2
+  * @group Multicopter Position Control
+diff --git a/src/modules/mc_pos_control/multicopter_responsiveness_params.c b/src/modules/mc_pos_control/multicopter_responsiveness_params.c
+index e0097f6c..76a31bba 100644
+--- a/src/modules/mc_pos_control/multicopter_responsiveness_params.c
++++ b/src/modules/mc_pos_control/multicopter_responsiveness_params.c
+@@ -57,7 +57,7 @@ PARAM_DEFINE_FLOAT(SYS_VEHICLE_RESP, -0.4f);
+  * If set to a negative value, the existing individual parameters are used.
+  *
+  * @min -20
+- * @max 20
++ * @max 250
+  * @decimal 1
+  * @increment 1
+  * @group Multicopter Position Control
+@@ -72,7 +72,7 @@ PARAM_DEFINE_FLOAT(MPC_XY_VEL_ALL, -10.f);
+  * If set to a negative value, the existing individual parameters are used.
+  *
+  * @min -3
+- * @max 8
++ * @max 50
+  * @decimal 1
+  * @increment 0.5
+  * @group Multicopter Position Control

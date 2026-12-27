@@ -13,6 +13,8 @@ def generate_launch_description():
     camera_profile = LaunchConfiguration('camera_profile')
     qos_reliability = LaunchConfiguration('qos_reliability')
     gz_model_prefix = LaunchConfiguration('gz_model_prefix')
+    vehicle_profile = LaunchConfiguration('vehicle_profile')
+    control_hz = LaunchConfiguration('control_hz')
 
     v2_cam_cond = IfCondition(PythonExpression(["'", camera_profile, "' != 'v1_legacy'"]))
     v1_down_cond = IfCondition(PythonExpression(["'", camera_profile, "' == 'v1_legacy'"]))
@@ -56,6 +58,8 @@ def generate_launch_description():
         DeclareLaunchArgument('camera_profile', default_value='v2_tri_cam'),
         DeclareLaunchArgument('qos_reliability', default_value='best_effort'),
         DeclareLaunchArgument('gz_model_prefix', default_value='auto'),
+        DeclareLaunchArgument('vehicle_profile', default_value='blackbird'),
+        DeclareLaunchArgument('control_hz', default_value='100.0'),
     ]
     for cfg in fleet:
         nodes.append(
@@ -66,7 +70,7 @@ def generate_launch_description():
         gz_model_expr = [
             PythonExpression([
                 "'", gz_model_prefix, "' if '", gz_model_prefix, "' != 'auto' else "
-                "('x500_down_cam' if '", camera_profile, "' == 'v1_legacy' else 'x500_v2_cam_test')"
+                "('x500_down_cam' if '", camera_profile, "' == 'v1_legacy' else '", vehicle_profile, "')"
             ]),
             f"_{cfg['idx']}",
         ]
@@ -85,7 +89,10 @@ def generate_launch_description():
                         LaunchConfiguration(cfg['oy_arg']),
                         value_type=float,
                     ),
-                    'control_hz': 50.0,
+                    'control_hz': ParameterValue(control_hz, value_type=float),
+                    'vehicle_profile': vehicle_profile,
+                    'gz_world': 'moving_target_arena',
+                    'gz_model': gz_model_expr,
                     'enable_gimbal_cmd': True,
                     'min_track_alt': ParameterValue(LaunchConfiguration('min_track_alt'), value_type=float),
                     'target_ref_alt': 5.5,
