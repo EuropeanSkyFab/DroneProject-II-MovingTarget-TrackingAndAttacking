@@ -242,3 +242,25 @@ ros2 launch flight_ctrl_pkg dynamics_calibrator.launch.py vehicle_profile:=black
 | **`0.2.1`** | 2026-12-04 | 保持 `PATROL` 复用常规档限幅（`4.5 m/s`），新增 `regulate_regular_horizontal()`、7 种机动动作的全大写白名单，以及非有限数值坐标与视线输入拦截，完成多节点联合启动与动作切换测试。 |
 | **`0.2.0`** | 2026-11-30 | 将第一阶段 `max_step_default` 调整为 `0.225`（`4.5 m/s`），统一三机 `0 / 3 / 6 m` 停机坪偏移，补全 `.mavlink` 安装规则与动力学标定节点扩展。 |
 | **`0.1.0`** | — | 初始版本，完成 50 Hz PX4 uXRCE-DDS 桥接、速度加速度前馈、相机转发与心跳超时 `RTL` 保护。 |
+
+---
+
+## 八、当前已实现范围与待确认清单（供跨组对齐）
+
+### 1. 本功能包（`src/flight_ctrl_pkg/`）已完成的第二阶段改动
+
+- **黑鸟构型建模与姿态控制**：完成 `blackbird` 前拉尾座物理模型与升阻力参数建模，将 `omni_0` 沿 `base_link` 机鼻方向移至 `z = +0.22 m` 处（超出 `+0.214 m` 鼻尖端点 `0.006 m`）以消除中心遮挡，并在 `px4-blackbird.params` 中显式配置 `14S` 电池参数（`BAT1_N_CELLS = 14`）。桥接层接入 `100 Hz` 连续 `compute_blackbird_so3_command()` 姿态与推力控制，实现由竖直起飞过渡至水平高速巡飞，覆盖 `30 m/s`、`100 m/s` 与 `200 m/s` 三档，并在无头硬件渲染联合仿真中达到 `200.01 m/s`（动态目标追击达 `200.3 m/s`）。
+- **PX4 参数上限补丁与大场地围栏**：提供 `scripts/px4_stage2_limits.patch` 放宽 `mc_pos_control` 参数上限；在 `px4-blackbird.params` 中配置 `EKF2_VEL_LIM = 300.0 m/s`、`GF_MAX_HOR_DIST = 1500.0 m` 与 `GF_MAX_VER_DIST = 75.0 m`，并将 `moving_target_arena.sdf` 地面尺寸扩建为 `2000 × 2000 m`。在 `ATTACK` 模式下，桥接侧不对水平目标坐标执行 `1 km` 软围栏截断，允许在 PX4 `1500.0 m` 水平地理围栏范围内执行远程追击。
+- **分级断联保护与多机接口兼容**：保留 7 种机动动作的全大写白名单、非有限数值输入拦截与 `min_track_alt = 0.0` 默认设置。心跳看门狗支持常规段 `1.5 s` 与高速段（三维合速度不低于 `100.0 m/s`）`0.5 s` 的墙钟超时阈值；高速失联后先进入桥接 `FAILSAFE_DECEL` 阶段执行气动泄能减速，再切入 `FAILSAFE_RTL` 并移交 PX4 执行 `AUTO_RTL` 自动返航着陆。同时保持 `/{drone_id}/state`（全局 ENU 位置与线速度、平飞 FLU 姿态与角速度）、`fc_status` 中的 `heartbeat_age_ms` 以及三机 `3.0 m` 停机坪偏移补偿输出。
+- **多路相机、云台逆解与标定扩展**：完成单机三路（三机九路并发）`omni_0`、`omni_1` 与 `camera_high` 图像及内参中继，订阅 `vision_pkg_interfaces/msg/GimbalSetpoint` 并解算 Gazebo 三轴云台关节角；扩展 `dynamics_calibrator.launch.py` 支持 `blackbird` 三档标定，同时保持第一阶段多旋翼构型（包括搭载三路相机的 `x500_v2_cam_test` 与对应 `x500_down_cam` 的 `camera_profile:=v1_legacy` 配置）向下兼容。
+
+### 2. 目前尚未实现、待定或由其他模块负责的项目
+
+- **需求中标注待定或暂未定稿的条目**：
+  1. **场地尚未扩建至 `3 km × 3 km`**：当前仿真场地与 PX4 地理围栏分别按 `2000 × 2000 m`（`±1000 m`）及 `1500.0 m` 半径实现，尚未扩展至 `3 km × 3 km`。后续是否将世界场地及中枢节点 `MAX_XY_DIST` 上限同步扩展至 `3 km × 3 km`，待总体需求进一步明确后再作调整。
+  2. **暂未新增 `ATTACK_FAILED` 动作枚举与 `gimbal_state` 话题反馈**：按接口变更说明，`ATTACK_FAILED` 状态机转移尚未最终冻结，当前暂不修改 7 种机动动作白名单（中枢目前通过下发 `RETURN` 切回 `30 m/s` 常规档）；`gimbal_state` 角度反馈目前作为视觉侧非必需可选项暂未发布。
+  3. **固定翼靶机模型与包外脚本保持现状**：当前联合仿真中敌方靶机仍沿用既有的四旋翼模型 `red_target_uav`，尚未替换为固定翼靶机模型；位于 `flight_ctrl_pkg` 包外的 `mock_nodes/start_swarm_sim.py` 本轮保持原样未作修改。
+- **跨组联调依赖与验证边界**：
+  1. **视觉模块（`vision_pkg`）联调配合条件**：当前 `vision_pkg` 默认以队列深度 `5`（ROS 2 默认 `RELIABLE` QoS）订阅三路相机图像，开展联合测试时可在桥接启动命令中显式传入 `qos_reliability:=reliable` 保持通信策略匹配（待视觉侧后续改用 `best_effort` 后可直接使用默认配置）。此外，`vision_pkg` 的相机安装旋转矩阵 `R_bc`（`camera_mount_matrix()`）与默认外参仍对应第一阶段下视/固定相机约定，全向搜索联调前需按 `blackbird` 的 `omni_0`、`omni_1` 与 `camera_high` 实际安装方向完成外参校核；若需在全链路中一并验证目标外形分类，需同步挂载权重文件 `uav_cls.pt`。
+  2. **中枢模块（`center_node_pkg`）联调配合条件**：针对第二阶段高速工况，中枢侧需同步对齐多处逻辑与参数阈值，包括结合高速余速调整 `RETURN` 降落切换门限（当前为 `horiz_dist > 0.5 m`）与两段式速度门控、将 `HEARTBEAT_TIMEOUT` 与 `link_status` 的断联判定在高速段与桥接 `0.5 s` 墙钟超时对齐，以及根据大场地需求重新标定交战夹回围栏（基于 `PATROL_SIZE = 100.0 m` 与 `FENCE_BACKOFF = 1.0 m` 形成的当前基线，及 `MAX_XY_DIST = 1000.0 m`）。
+  3. **仿真与真机验证范围**：现阶段全部测试结论均在 PX4 SITL 与 Gazebo Harmonic 无头硬件渲染环境下测得，尚未开展物理真机试飞；第一阶段前斜下视相机配置（`camera_profile:=v1_legacy`，对应 `x500_down_cam`）本轮已通过单元测试与启动参数检查完成回归验证，尚未在 Gazebo 联合仿真中重新执行该构型的全流程飞行验证。
