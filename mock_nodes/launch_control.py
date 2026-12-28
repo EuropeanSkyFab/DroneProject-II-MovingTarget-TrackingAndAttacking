@@ -138,6 +138,10 @@ class GroundStationGUI:
         self.create_btn(btn_frame, "PATROL", 3, 0,
                         {**btn_conf, "bg": "#2e8b57", "activebackground": "#3cb371"},
                         columnspan=2)
+        # 2026-12-25：ATTACK 中脱靶/人工判定失败时进入 ATTACK_FAILED（仅 ATTACK 可发）
+        self.create_btn(btn_frame, "ATTACK_FAILED", 4, 0,
+                        {**btn_conf, "bg": "#8b5a00", "activebackground": "#b87400"},
+                        columnspan=2)
 
         # (视觉/规划注入区，你自己保留之前的代码即可)
                 # ★ 将注入区插在按钮区和指令输出终端之间

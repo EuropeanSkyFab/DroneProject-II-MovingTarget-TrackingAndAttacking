@@ -21,15 +21,16 @@ P1/P2/P3 的纯函数里。
 # !    保持点（第一次进 L3 时的己方位置），覆盖中枢保留的上一帧点；己方
 # !    状态失效时不发布，也不伪造“清空”消息。中枢仍会保留上一帧点
 # !    最多 2.0s（实测 1.98s）。
-# ! 3) 单帧步长按动作分档（launch 默认 TRACK 0.225 / INTERCEPT 0.38 / ATTACK 0.62，
-# !    max_step=0.30 作兜底）。修改参数时需同步 launch、节点默认值与测试断言。
+# ! 3) 单帧步长按动作分档（50 Hz 试点，对齐 4.5 / 7.6 / 12.4 m/s：
+# !    TRACK 0.09 / INTERCEPT 0.152 / ATTACK 0.248，max_step=0.12 作兜底）。
+# !    修改参数时需同步 launch、节点默认值与测试断言。
 
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field, replace
 from math import hypot, isfinite
-from typing import Deque, Optional
+from typing import Deque, Optional, Sequence
 
 from algorithm_pkg.algorithm_core import (
     TargetSample,
@@ -49,6 +50,10 @@ from algorithm_pkg.plan_policy import hover_in_envelope
 from algorithm_pkg.plan_types import PLAN_ACTIONS, PlanResult
 from algorithm_pkg.safety_guard import apply_safety_guard
 from algorithm_pkg.validators import ANOMALY_INVALID, ANOMALY_STALE
+from algorithm_pkg.vision_gate import (
+    VisionTargetCandidate,
+    select_vision_target,
+)
 
 # ROS 时间戳比较容差：秒。与 P3 validators 的 1e-6 保持一致。
 TIME_EPS = 1e-6
@@ -188,6 +193,59 @@ class TargetBuffer:
             max_age=max_age,
             max_speed=max_speed,
         )
+
+
+@dataclass
+class VisionTargetFeed:
+    """把 ``/vision/targets`` 多目标候选过滤、关联并喂入视觉 ``TargetBuffer``。
+
+    当已跟踪的关联目标 ``target_id >= 0`` 切换到另一个不同的关联 ``target_id`` 时，
+    清空旧缓存样本，避免把不同目标的历史点混合做最小二乘速度拟合。
+    """
+
+    buffer: TargetBuffer
+    max_var: float = 100.0
+    min_z: float = -1e-3
+    max_z: float = 50.0
+    min_confidence: float = 0.0
+    active_target_id: Optional[int] = None
+
+    def ingest(
+        self,
+        candidates: Sequence[VisionTargetCandidate],
+        now: float,
+    ) -> tuple[Optional[VisionTargetCandidate], Optional[str], dict[str, int]]:
+        """筛选最优敌方目标并尝试写入 ``buffer``。
+
+        Returns:
+            ``(selected, offer_problem, reject_counts)``。
+        """
+        selected, reject_counts = select_vision_target(
+            candidates,
+            max_var=self.max_var,
+            min_z=self.min_z,
+            max_z=self.max_z,
+            min_confidence=self.min_confidence,
+            preferred_id=self.active_target_id,
+        )
+        if selected is None:
+            return None, None, reject_counts
+
+        if (
+            self.active_target_id is not None
+            and self.active_target_id >= 0
+            and selected.target_id >= 0
+            and selected.target_id != self.active_target_id
+        ):
+            self.buffer = TargetBuffer(
+                history_sec=self.buffer.history_sec,
+                max_samples=self.buffer.max_samples,
+            )
+
+        problem = self.buffer.offer(selected.stamp, selected.position, now)
+        if problem is None and selected.target_id >= 0:
+            self.active_target_id = selected.target_id
+        return selected, problem, reject_counts
 
 
 def choose_target(

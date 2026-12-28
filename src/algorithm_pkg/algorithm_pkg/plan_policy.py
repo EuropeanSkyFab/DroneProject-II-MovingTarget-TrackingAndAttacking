@@ -195,7 +195,7 @@ def plan(
             reason=solution.reason,
         )
 
-    # 8. 安全边界：ATTACK 不再在 P2 里先把点裁回 own + 0.62 m，
+    # 8. 安全边界：ATTACK 不再在 P2 里先把点裁回 own + max_step_attack（50 Hz 下 0.248 m），
     #    以免低速靶下桥接位置误差不足（仅 ~2 m/s）达不到 >= 8 m/s；此处只保留
     #    XY 演习区与高度 [min_alt, max_alt] 边界保护（真机平滑由桥接侧承担）。
     constraint_own = None if action == "ATTACK" else own

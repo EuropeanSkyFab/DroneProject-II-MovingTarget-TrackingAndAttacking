@@ -14,7 +14,7 @@ from support.vision_mock import MockVision
 from support.params import PRODUCTION_PARAMS
 
 
-DT = 0.05
+DT = 0.02
 T_START = 100.0
 RUN_SECONDS = 5.0
 TURN_AT = 1.5
@@ -66,7 +66,7 @@ def test_vision_mock_maneuver_keeps_normal_but_lags(measured, scenario_chart):
         "#D9D9D9",
     )
     scenario_chart.note(
-        "参数：生产基线 v_max=4.50、分档步长 0.225/0.38/0.62、"
+        "参数：生产基线 v_max=4.50、50 Hz 分档步长 0.09/0.152/0.248、"
         "max_pred_age=0.45；action=TRACK。\n"
         "目标先沿 +x，1.5 s 后折向 +y；延迟 0.3 s 未超过门限，"
         "级别保持 NORMAL，转弯段误差增大。"

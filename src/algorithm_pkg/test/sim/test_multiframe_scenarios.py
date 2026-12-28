@@ -1,6 +1,6 @@
 """3 条多帧场景：短遮挡、追不上尾随、ATTACK 保持。
 
-三条测试按 20 Hz 推进，统一走 ``adapter_core.plan_drone``，参数用生产基线。
+三条测试按 50 Hz 推进，统一走 ``adapter_core.plan_drone``，参数用生产基线。
 己方每帧朝发点最多走 ``v_max*dt``，只作为闭环推进；不模拟中枢 2 s 保留和
 飞控动力学。图表由 ``scenario_chart`` fixture 在用例结束后生成。
 """
@@ -23,7 +23,7 @@ from algorithm_pkg.plan_types import PlanResult
 from support.params import PRODUCTION_PARAMS
 
 
-DT = 0.05
+DT = 0.02
 T_START = 100.0
 OWN_START = (0.0, 0.0, 10.0)
 
@@ -108,7 +108,7 @@ def _simulate(
     visible_fn: Callable[[float], bool],
     ego_lost_fn: Optional[Callable[[float], bool]] = None,
 ) -> list[Frame]:
-    """按 20 Hz 推进一帧规划，己方朝发点移动。
+    """按 50 Hz 推进一帧规划，己方朝发点移动。
 
     目标不可见时给 ``plan_drone`` 传 ``target=None``，降级由 P3 自己判断；
     己方断流时传 ``own=None``、``ego_stamp=None``。
@@ -121,7 +121,7 @@ def _simulate(
     total = int(round(duration / DT)) + 1
     for index in range(total):
         now = T_START + DT * index
-        t = now - T_START
+        t = round(now - T_START, 6)
         truth = target_fn(t)
         visible = visible_fn(t)
         if visible:
@@ -185,32 +185,32 @@ def _add_to_chart(scenario_chart, frames: list[Frame], series: str) -> None:
 def test_multiframe_track_short_occlusion(measured, scenario_chart):
     """场景：A 场景改造。TRACK，目标东 3 m/s，2.0 s 转北 3 m/s，2.0～2.6 s 遮挡。
 
-    预期：2.00 s 第 1 帧 NORMAL 不发点；2.05 s 进 L1 并继续发外推点；
-    2.65 s 因目标回来进入恢复确认 HOLDING；2.75 s 回 NORMAL；
+    预期：2.00 s 第 1 帧 NORMAL 不发点；2.08 s（n_enter=5）进 L1 并继续发外推点；
+    2.60 s 因目标回来进入恢复确认 HOLDING；2.74 s（n_recover=8）回 NORMAL；
     遮挡期间不进入 L2（0.6 s < t_extrap_max=1.0 s）。
     """
     frames = _simulate("TRACK", 5.0, _target_a, _visible_a)
     records = _records(frames)
 
     scenario_chart.configure(
-        headline="短遮挡 0.6 s：TRACK 进 L1 继续外推，2.65 s 恢复确认后回 NORMAL",
+        headline="短遮挡 0.6 s：TRACK 进 L1 继续外推，2.74 s 恢复确认后回 NORMAL",
         subtitle="目标 (20,0,10) 东 3 m/s，2.0 s 转北 3 m/s，2.0～2.6 s 遮挡；"
-                 "参数：生产基线 v_max=4.50 m/s、分档步长 0.225/0.38/0.62 m/帧。",
+                 "参数：生产基线 v_max=4.50 m/s、50 Hz 分档步长 0.09/0.152/0.248 m/帧。",
     )
     scenario_chart.note(
-        "参数：生产基线 v_max=4.50、分档步长 0.225/0.38/0.62、"
+        "参数：生产基线 v_max=4.50、50 Hz 分档步长 0.09/0.152/0.248、"
         "max_pred_age=0.45、t_extrap_max=1.0；action=TRACK。\n"
-        "拐点：100.00 目标丢失；100.05 进 L1；102.65 进 HOLDING；"
-        "102.75 回 NORMAL。"
+        "拐点：102.00 目标丢失；102.08 进 L1；102.60 进 HOLDING；"
+        "102.74 回 NORMAL。"
     )
     scenario_chart.band(
         T_START + 2.0, T_START + 2.6, "A 目标遮挡", "#F2D7C8"
     )
     for event_t, label in (
         (T_START + 2.0, "目标丢失"),
-        (T_START + 2.05, "进 L1"),
-        (T_START + 2.65, "进 HOLDING"),
-        (T_START + 2.75, "回 NORMAL"),
+        (T_START + 2.08, "进 L1"),
+        (T_START + 2.60, "进 HOLDING"),
+        (T_START + 2.74, "回 NORMAL"),
     ):
         scenario_chart.event(event_t, label)
     _add_to_chart(scenario_chart, frames, "A_track")
@@ -220,18 +220,18 @@ def test_multiframe_track_short_occlusion(measured, scenario_chart):
     assert first_missing.reason == "target_missing"
     assert not should_publish(first_missing)
 
-    extrapolating = records[2.05].result
+    extrapolating = records[2.08].result
     assert extrapolating.level == "EXTRAPOLATING"
     assert should_publish(extrapolating)
     # L1 点应领先己方，说明仍在按目标速度外推，而不是停在原地。
-    assert extrapolating.point[0] > records[2.05].own[0]
+    assert extrapolating.point[0] > records[2.08].own[0]
 
-    holding = records[2.65].result
+    holding = records[2.60].result
     assert holding.level == "HOLDING"
     assert holding.reason == "hold_fixed_anchor"
-    assert holding.point == pytest.approx(records[2.65].own)
+    assert holding.point == pytest.approx(records[2.60].own)
 
-    recovered = records[2.75].result
+    recovered = records[2.74].result
     assert recovered.level == "NORMAL"
     assert recovered.reason == "track_lead_point"
     assert should_publish(recovered)
@@ -239,9 +239,9 @@ def test_multiframe_track_short_occlusion(measured, scenario_chart):
     assert recovered.point[1] > 0.0
 
     measured(
-        f"2.05 s 进 L1，点 {tuple(round(v, 2) for v in extrapolating.point)}；"
-        f"2.65 s HOLDING 锚点 {tuple(round(v, 2) for v in holding.point)}；"
-        f"2.75 s 回 NORMAL，点 y={recovered.point[1]:.2f}"
+        f"2.08 s 进 L1，点 {tuple(round(v, 2) for v in extrapolating.point)}；"
+        f"2.60 s HOLDING 锚点 {tuple(round(v, 2) for v in holding.point)}；"
+        f"2.74 s 回 NORMAL，点 y={recovered.point[1]:.2f}"
     )
 
 
@@ -250,8 +250,8 @@ def test_multiframe_intercept_unreachable_tail(measured, scenario_chart):
 
     预期：可见期因目标快于 v_max_intercept 持续返回尾随点
     （reason=fallback_tail，reachable=False）；3.00 s 目标丢失第 1 帧
-    NORMAL 不发点；3.05 s 进 L1；4.00 s 进 L2 并固定锚点；
-    4.50 s 目标回来，4.60 s 回 NORMAL 后仍发尾随点。
+    NORMAL 不发点；3.08 s（n_enter=5）进 L1；4.00 s 进 L2 并固定锚点；
+    4.50 s 目标回来，4.64 s（n_recover=8）回 NORMAL 后仍发尾随点。
     """
     frames = _simulate("INTERCEPT", 6.0, _target_b, _visible_b)
     records = _records(frames)
@@ -259,24 +259,24 @@ def test_multiframe_intercept_unreachable_tail(measured, scenario_chart):
     scenario_chart.configure(
         headline="追不上：INTERCEPT 持续发尾随点，目标丢失 1.5 s 进 L2 固定锚点",
         subtitle="目标 (20,0,10) 以 9 m/s 远离，v_max_intercept=7.60 m/s，"
-                 "d_tail=4.0 m；3.0～4.5 s 丢失；INTERCEPT 步长 0.38 m/帧。",
+                 "d_tail=4.0 m；3.0～4.5 s 丢失；50 Hz INTERCEPT 步长 0.152 m/帧。",
     )
     scenario_chart.note(
-        "参数：生产基线 v_max_intercept=7.60、INTERCEPT 步长 0.38、"
+        "参数：生产基线 v_max_intercept=7.60、50 Hz INTERCEPT 步长 0.152、"
         "d_tail=4.0；目标 9.00 m/s，快于拦截档。\n"
-        "拐点：100.00 velocity_unavailable；100.05 fallback_tail；"
-        "103.00 目标丢失；103.05 进 L1；104.00 进 L2；"
-        "104.60 回 NORMAL。"
+        "拐点：100.00 velocity_unavailable；100.02 fallback_tail；"
+        "103.00 目标丢失；103.08 进 L1；104.00 进 L2；"
+        "104.64 回 NORMAL。"
     )
     scenario_chart.band(
         T_START + 3.0, T_START + 4.5, "B 目标丢失", "#F2D7C8"
     )
     for event_t, label in (
         (T_START + 3.0, "目标丢失"),
-        (T_START + 3.05, "进 L1"),
+        (T_START + 3.08, "进 L1"),
         (T_START + 4.0, "进 L2"),
         (T_START + 4.5, "目标回来"),
-        (T_START + 4.6, "回 NORMAL"),
+        (T_START + 4.64, "回 NORMAL"),
     ):
         scenario_chart.event(event_t, label)
     _add_to_chart(scenario_chart, frames, "B_intercept")
@@ -285,7 +285,7 @@ def test_multiframe_intercept_unreachable_tail(measured, scenario_chart):
     assert no_velocity.reason == "velocity_unavailable"
     assert not should_publish(no_velocity)
 
-    tail = records[0.05].result
+    tail = records[0.02].result
     assert tail.reason == "fallback_tail"
     assert should_publish(tail)
     assert tail.reachable is False
@@ -296,7 +296,7 @@ def test_multiframe_intercept_unreachable_tail(measured, scenario_chart):
     assert first_missing.reason == "target_missing"
     assert not should_publish(first_missing)
 
-    extrapolating = records[3.05].result
+    extrapolating = records[3.08].result
     assert extrapolating.level == "EXTRAPOLATING"
     assert should_publish(extrapolating)
 
@@ -307,17 +307,17 @@ def test_multiframe_intercept_unreachable_tail(measured, scenario_chart):
     # 锚点不跟着目标继续向东跑。
     assert holding.point[0] < records[4.0].truth[0]
 
-    recovered = records[4.6].result
+    recovered = records[4.64].result
     assert recovered.level == "NORMAL"
     assert recovered.reason == "fallback_tail"
     assert should_publish(recovered)
     assert recovered.reachable is False
 
     measured(
-        f"0.05 s 尾随点 {tuple(round(v, 2) for v in tail.point)}；"
+        f"0.02 s 尾随点 {tuple(round(v, 2) for v in tail.point)}；"
         f"4.00 s L2 锚点 {tuple(round(v, 2) for v in holding.point)}，"
         f"目标已到 x={records[4.0].truth[0]:.2f}；"
-        f"4.60 s 恢复尾随"
+        f"4.64 s 恢复尾随"
     )
 
 
@@ -325,19 +325,19 @@ def test_multiframe_attack_loss_dropout(measured, scenario_chart):
     """场景：C 场景改造。ATTACK，目标北 4 m/s 后转东，2.0～2.8 s 遮挡，
     2.3～2.8 s 己方断流。
 
-    预期：0.00 s、2.00 s 出现 hold_attack_no_solution；2.05 s 进 L1；
-    2.35 s 己方断流触发 L3（no_plan_ego_lost），L3 期间不发点；
-    2.85 s 恢复 HOLDING 并固定锚点；2.95 s 回 NORMAL。
+    预期：0.00 s、2.00 s 出现 hold_attack_no_solution；2.08 s（n_enter=5）进 L1；
+    2.38 s 己方断流触发 L3（no_plan_ego_lost），L3 期间不发点；
+    2.84 s（n_exit=3）恢复 HOLDING 并固定锚点；2.94 s（n_recover=8）回 NORMAL。
     """
     frames = _simulate("ATTACK", 7.0, _target_c, _visible_c, _ego_lost_c)
     records = _records(frames)
 
     scenario_chart.configure(
         headline="ATTACK 目标转向：遮挡 0.8 s 进 L1，己方断流 0.5 s 进 L3，"
-                 "2.85 s 恢复悬停",
+                 "2.84 s 恢复悬停",
         subtitle="目标 (30,0,10) 北 4 m/s，2.0 s 转东 4 m/s；2.0～2.8 s 遮挡，"
                  "2.3～2.8 s 己方断流；v_max_attack=12.40 m/s，"
-                 "ATTACK 步长 0.62 m/帧。",
+                 "50 Hz ATTACK 步长 0.248 m/帧。",
         annotations=[
             {
                 "panel": "B", "x": 31.0, "y": 4.0,
@@ -354,11 +354,11 @@ def test_multiframe_attack_loss_dropout(measured, scenario_chart):
         ],
     )
     scenario_chart.note(
-        "参数：生产基线 v_max_attack=12.40、ATTACK 步长 0.62、"
+        "参数：生产基线 v_max_attack=12.40、50 Hz ATTACK 步长 0.248、"
         "max_pred_age=0.45；action=ATTACK。\n"
-        "拐点：100.00 hold_attack_no_solution；100.05 拦截点；"
-        "102.00 再保持；102.05 进 L1；102.35 进 L3；"
-        "102.85 进 HOLDING；102.95 回 NORMAL。"
+        "拐点：100.00 hold_attack_no_solution；100.02 拦截点；"
+        "102.00 再保持；102.08 进 L1；102.38 进 L3；"
+        "102.84 进 HOLDING；102.94 回 NORMAL。"
     )
     scenario_chart.band(
         T_START + 2.0, T_START + 2.8, "A 目标遮挡", "#F2D7C8"
@@ -368,11 +368,11 @@ def test_multiframe_attack_loss_dropout(measured, scenario_chart):
     )
     for event_t, label in (
         (T_START + 2.0, "目标遮挡"),
-        (T_START + 2.05, "进 L1"),
-        (T_START + 2.35, "进 L3"),
+        (T_START + 2.08, "进 L1"),
+        (T_START + 2.38, "进 L3"),
         (T_START + 2.8, "己方恢复"),
-        (T_START + 2.85, "进 HOLDING"),
-        (T_START + 2.95, "回 NORMAL"),
+        (T_START + 2.84, "进 HOLDING"),
+        (T_START + 2.94, "回 NORMAL"),
     ):
         scenario_chart.event(event_t, label)
     _add_to_chart(scenario_chart, frames, "C_attack")
@@ -383,37 +383,37 @@ def test_multiframe_attack_loss_dropout(measured, scenario_chart):
     assert attack_hold.action == "ATTACK"
     assert attack_hold.point == pytest.approx(OWN_START)
 
-    assert records[0.05].result.reason == "intercept_point"
+    assert records[0.02].result.reason == "intercept_point"
 
     second_hold = records[2.0].result
     assert second_hold.reason == "hold_attack_no_solution"
     assert should_publish(second_hold)
 
-    extrapolating = records[2.05].result
+    extrapolating = records[2.08].result
     assert extrapolating.level == "EXTRAPOLATING"
     assert extrapolating.reason == "intercept_point"
 
-    no_plan = records[2.35].result
+    no_plan = records[2.38].result
     assert no_plan.level == "NO_PLAN"
     assert no_plan.reason == "no_plan_ego_lost"
     assert not should_publish(no_plan)
-    for t in (2.35, 2.5, 2.8):
+    for t in (2.38, 2.5, 2.78):
         assert not should_publish(records[t].result)
 
-    holding = records[2.85].result
+    holding = records[2.84].result
     assert holding.level == "HOLDING"
     assert holding.reason == "hold_fixed_anchor"
-    assert holding.point == pytest.approx(records[2.85].own)
+    assert holding.point == pytest.approx(records[2.84].own)
 
-    recovered = records[2.95].result
+    recovered = records[2.94].result
     assert recovered.level == "NORMAL"
     assert recovered.reason == "intercept_point"
 
     measured(
         f"0.00 s ATTACK 保持点 {tuple(round(v, 2) for v in attack_hold.point)}；"
-        f"2.35 s 进 L3 不发点；2.85 s HOLDING 锚点 "
+        f"2.38 s 进 L3 不发点；2.84 s HOLDING 锚点 "
         f"{tuple(round(v, 2) for v in holding.point)}；"
-        f"2.95 s 回 NORMAL"
+        f"2.94 s 回 NORMAL"
     )
 
 
@@ -447,11 +447,11 @@ def test_multiframe_level_coverage_summary(measured, scenario_chart):
     scenario_chart.configure(
         mode="bar",
         headline="多帧覆盖：L1/L2 由三条用例覆盖，L3 只由 C 覆盖",
-        subtitle="只画异常级别帧数，NORMAL 未画；每条用例 20 Hz。",
+        subtitle="只画异常级别帧数，NORMAL 未画；每条用例 50 Hz。",
         source="数据来源：test_multiframe_scenarios.py 的 A/B/C 三条用例",
         bar={
             "categories": [name for name, _ in scenarios],
-            "ylabel": "异常级别帧数（20 Hz）",
+            "ylabel": "异常级别帧数（50 Hz）",
             "series": [
                 {
                     "label": "L1 外推",

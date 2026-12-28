@@ -22,6 +22,7 @@ from algorithm_pkg.adapter_core import (
     POINT_NON_FINITE,
     DroneRuntime,
     TargetBuffer,
+    VisionTargetFeed,
     choose_target,
     level_transition,
     payload,
@@ -32,11 +33,19 @@ from algorithm_pkg.adapter_core import (
 from algorithm_pkg.algorithm_core import TargetState
 from algorithm_pkg.plan_params import PlanParams
 from algorithm_pkg.plan_types import PlanResult
+from algorithm_pkg.vision_gate import (
+    TARGET_CLASS_FIXED_WING,
+    TARGET_CLASS_MULTIROTOR,
+    TARGET_CLASS_OWN_UAV,
+    TARGET_SOURCE_HIGH,
+    TARGET_SOURCE_OMNI,
+    VisionTargetCandidate,
+)
 
 
 def _params(**overrides) -> PlanParams:
-    """测试用参数：默认单帧跳变 0.30m，与 launch 默认一致。"""
-    values = {"max_step": 0.30}
+    """测试用参数：默认 50 Hz 单帧跳变 0.12 m，与 launch 默认一致。"""
+    values = {"max_step": 0.12}
     values.update(overrides)
     return PlanParams(**values)
 
@@ -306,25 +315,28 @@ def test_attack_no_solution_publishes_hold_point(measured):
 
 
 def test_missing_ego_goes_no_plan_and_does_not_publish(measured):
-    """场景：连续两帧没有己方状态，目标是新鲜的。
+    """场景：连续 5 帧没有己方状态，目标是新鲜的（n_enter=5）。
 
-    预期：第 2 帧进入 NO_PLAN（no_plan_ego_lost），point=None。
+    预期：第 5 帧进入 NO_PLAN（no_plan_ego_lost），point=None。
     """
     runtime = DroneRuntime.create(_params())
     target = _target(now=10.0)
     first = plan_drone(
         runtime, "TRACK", None, target, None, 10.0, _params()
     )
-    second = plan_drone(
-        runtime, "TRACK", None, target, None, 10.05, _params()
-    )
+    entered = first
+    for index in range(1, 5):
+        entered = plan_drone(
+            runtime, "TRACK", None, target, None, 10.0 + 0.02 * index, _params()
+        )
     measured(
-        f"first_level={first.level}, second_level={second.level}, "
-        f"second_reason={second.reason}, publish={should_publish(second)}"
+        f"first_level={first.level}, entered_level={entered.level}, "
+        f"entered_reason={entered.reason}, publish={should_publish(entered)}"
     )
-    assert second.level == "NO_PLAN"
-    assert second.reason == "no_plan_ego_lost"
-    assert not should_publish(second)
+    assert first.level == "NORMAL"
+    assert entered.level == "NO_PLAN"
+    assert entered.reason == "no_plan_ego_lost"
+    assert not should_publish(entered)
 
 
 def test_ego_time_reversed_frame_is_discarded(measured):
@@ -390,8 +402,8 @@ def test_track_recapture_carries_target_source_stamp_and_defers_anchor(measured)
           不捕获 l2_anchor；超过 5.0 s 超时才以当前最新己方位置固定锚点，不往回飞。
     """
     params = PlanParams(
-        max_step=0.30,
-        max_step_track=0.225,
+        max_step=0.12,
+        max_step_track=0.09,
         max_pred_age=0.45,
         t_extrap_max=1.0,
         track_lead_sec=0.5,
@@ -399,8 +411,8 @@ def test_track_recapture_carries_target_source_stamp_and_defers_anchor(measured)
     )
     runtime = DroneRuntime.create(params)
     own = (0.0, 0.0, 10.0)
-    for index in range(5):
-        now = 100.0 + 0.05 * index
+    for index in range(10):
+        now = 100.0 + 0.02 * index
         plan_drone(
             runtime,
             "TRACK",
@@ -410,13 +422,13 @@ def test_track_recapture_carries_target_source_stamp_and_defers_anchor(measured)
             now,
             params,
         )
-    last_target_stamp = 100.20
+    last_target_stamp = 100.18
 
-    # 丢失 2.5 s（102.70 s）：已过 t_extrap_max=1.0 s，但在 track_recapture_sec=5.0 s 内。
+    # 丢失 2.5 s（102.68 s）：已过 t_extrap_max=1.0 s，但在 track_recapture_sec=5.0 s 内。
     recap = None
-    for index in range(1, 51):
-        now = last_target_stamp + 0.05 * index
-        own = (own[0] + 0.2, 0.0, 10.0)
+    for index in range(1, 126):
+        now = last_target_stamp + 0.02 * index
+        own = (own[0] + 0.08, 0.0, 10.0)
         recap = plan_drone(runtime, "TRACK", own, None, now, now, params)
 
     assert recap is not None
@@ -425,12 +437,12 @@ def test_track_recapture_carries_target_source_stamp_and_defers_anchor(measured)
     assert recap.source_stamp == pytest.approx(last_target_stamp)
     assert runtime.l2_anchor is None
 
-    # 继续丢失到 5.2 s（105.40 s）：超过 track_recapture_sec=5.0 s，此时以当前位置固定锚点。
+    # 继续丢失到 5.2 s（105.38 s）：超过 track_recapture_sec=5.0 s，此时以当前位置固定锚点。
     timeout = None
     own_at_timeout = None
-    for index in range(51, 105):
-        now = last_target_stamp + 0.05 * index
-        own = (own[0] + 0.2, 0.0, 10.0)
+    for index in range(126, 261):
+        now = last_target_stamp + 0.02 * index
+        own = (own[0] + 0.08, 0.0, 10.0)
         timeout = plan_drone(runtime, "TRACK", own, None, now, now, params)
         if timeout.reason == "hold_fixed_anchor" and own_at_timeout is None:
             own_at_timeout = own
@@ -439,7 +451,7 @@ def test_track_recapture_carries_target_source_stamp_and_defers_anchor(measured)
     assert timeout.reason == "hold_fixed_anchor"
     assert own_at_timeout is not None
     assert timeout.point == pytest.approx(own_at_timeout)
-    assert timeout.source_stamp == pytest.approx(last_target_stamp + 0.05 * 104)
+    assert timeout.source_stamp == pytest.approx(last_target_stamp + 0.02 * 260)
 
     measured(
         f"2.5s={recap.reason} source={recap.source_stamp:.2f}; "
@@ -478,12 +490,12 @@ def test_patrol_stops_publishing_and_clears_anchors(measured):
 def test_attack_pass_through_switches_at_20m_and_crosses_05m(measured):
     """场景：ATTACK 从 25 m 外切入 20 m 内穿越点，并在距目标 0.2 m 内继续发布。
 
-    预期：25 m 时走 intercept_point；进入 18 m 瞬间立刻切 attack_pass_through=(28,0,10)，
-          不被 p_prev 的 0.62 m 步长拖慢；距目标 0.2 m 仍输出 (20.2,0,10)，不触发拒发保持。
+    预期：25 m 时走 intercept_point；进入 18 m 瞬间立刻切 attack_pass_through=(35,0,10)，
+          不被 p_prev 的 0.248 m 步长拖慢；距目标 0.2 m 仍输出 (35,0,10)，不触发拒发保持。
     """
     params = PlanParams(
         v_max_attack=12.4,
-        max_step_attack=0.62,
+        max_step_attack=0.248,
         min_distance=0.5,
         attack_pass_distance=20.0,
         attack_pass_lead=10.0,
@@ -493,24 +505,103 @@ def test_attack_pass_through_switches_at_20m_and_crosses_05m(measured):
     r1 = plan_drone(runtime, "ATTACK", (0.0, 0.0, 10.0), tgt_far, 100.0, 100.0, params)
     assert r1.reason == "intercept_point"
 
-    tgt_near = _target(100.05, position=(25.0, 0.0, 10.0), velocity=(0.0, 0.0, 0.0))
-    r2 = plan_drone(runtime, "ATTACK", (7.0, 0.0, 10.0), tgt_near, 100.05, 100.05, params)
+    tgt_near = _target(100.02, position=(25.0, 0.0, 10.0), velocity=(0.0, 0.0, 0.0))
+    r2 = plan_drone(runtime, "ATTACK", (7.0, 0.0, 10.0), tgt_near, 100.02, 100.02, params)
     assert r2.reason == "attack_pass_through"
     assert r2.point == pytest.approx((35.0, 0.0, 10.0))
 
-    tgt_close = _target(100.10, position=(25.0, 0.0, 10.0), velocity=(0.0, 0.0, 0.0))
-    r3 = plan_drone(runtime, "ATTACK", (24.8, 0.0, 10.0), tgt_close, 100.10, 100.10, params)
+    tgt_close = _target(100.04, position=(25.0, 0.0, 10.0), velocity=(0.0, 0.0, 0.0))
+    r3 = plan_drone(runtime, "ATTACK", (24.8, 0.0, 10.0), tgt_close, 100.04, 100.04, params)
     assert should_publish(r3)
     assert r3.reason == "attack_pass_through"
     assert r3.point == pytest.approx((35.0, 0.0, 10.0))
 
     # 穿飞到目标后方 0.5 m 时，因近距锁存仍在激活期，不能 180° 折返指回 (15,0,10)。
-    tgt_passed = _target(100.15, position=(25.0, 0.0, 10.0), velocity=(0.0, 0.0, 0.0))
-    r4 = plan_drone(runtime, "ATTACK", (25.5, 0.0, 10.0), tgt_passed, 100.15, 100.15, params)
+    tgt_passed = _target(100.06, position=(25.0, 0.0, 10.0), velocity=(0.0, 0.0, 0.0))
+    r4 = plan_drone(runtime, "ATTACK", (25.5, 0.0, 10.0), tgt_passed, 100.06, 100.06, params)
     assert should_publish(r4)
     assert r4.reason == "attack_pass_through"
     assert r4.point == pytest.approx((35.0, 0.0, 10.0))
 
     measured(
         f"25m={r1.reason}; 18m={r2.point}; 0.2m={r3.point}; passed={r4.point}"
+    )
+
+
+def test_vision_target_feed_filters_and_resets_buffer_on_id_switch(measured):
+    """场景：/vision/targets 同帧混入 OMNI/己方/高精敌方，随后关联敌机 ID 从 1 切到 2。
+
+    预期：OMNI 与己方目标被过滤；切到不同 target_id 时清空旧采样缓存，
+          避免两个不同目标的跨位置拟合出超速坏点。
+    """
+    cov = [0.0] * 36
+    cov[0] = cov[7] = cov[14] = 1.0
+    feed = VisionTargetFeed(buffer=TargetBuffer(history_sec=3.0))
+
+    omni = VisionTargetCandidate(
+        target_id=-1,
+        class_id=TARGET_CLASS_FIXED_WING,
+        source=TARGET_SOURCE_OMNI,
+        position=(100.0, 0.0, 10.0),
+        covariance=cov,
+        confidence=0.5,
+        stamp=10.0,
+    )
+    own = VisionTargetCandidate(
+        target_id=99,
+        class_id=TARGET_CLASS_OWN_UAV,
+        source=TARGET_SOURCE_HIGH,
+        position=(5.0, 0.0, 10.0),
+        covariance=cov,
+        confidence=0.99,
+        stamp=10.0,
+    )
+    enemy1_a = VisionTargetCandidate(
+        target_id=1,
+        class_id=TARGET_CLASS_MULTIROTOR,
+        source=TARGET_SOURCE_HIGH,
+        position=(20.0, 0.0, 10.0),
+        covariance=cov,
+        confidence=0.9,
+        stamp=10.0,
+    )
+    selected1, problem1, rejects1 = feed.ingest([omni, own, enemy1_a], now=10.0)
+    assert selected1 is not None and selected1.target_id == 1
+    assert problem1 is None
+    assert rejects1 == {"not_high_source": 1, "own_uav_ignored": 1}
+
+    enemy1_b = VisionTargetCandidate(
+        target_id=1,
+        class_id=TARGET_CLASS_MULTIROTOR,
+        source=TARGET_SOURCE_HIGH,
+        position=(20.2, 0.0, 10.0),
+        covariance=cov,
+        confidence=0.9,
+        stamp=10.1,
+    )
+    feed.ingest([enemy1_b], now=10.1)
+    assert len(feed.buffer.samples) == 2
+    assert feed.active_target_id == 1
+
+    # 切换到远处的敌机 id=2：如果不清缓存，0.1 s 跳 200 m 会被 max_speed=15 拒掉。
+    enemy2 = VisionTargetCandidate(
+        target_id=2,
+        class_id=TARGET_CLASS_FIXED_WING,
+        source=TARGET_SOURCE_HIGH,
+        position=(220.0, 50.0, 10.0),
+        covariance=cov,
+        confidence=0.95,
+        stamp=10.2,
+    )
+    selected2, problem2, _ = feed.ingest([enemy2], now=10.2)
+    assert selected2 is not None and selected2.target_id == 2
+    assert problem2 is None
+    assert feed.active_target_id == 2
+    assert len(feed.buffer.samples) == 1
+    pred = feed.buffer.predict(10.2, max_age=1.0, max_speed=15.0)
+    assert pred is not None
+    assert pred.position == pytest.approx((220.0, 50.0, 10.0))
+
+    measured(
+        f"id=1 样本={2}，切 id=2 后缓存重置为 {len(feed.buffer.samples)} 帧，pred={pred.position}"
     )

@@ -10,10 +10,10 @@ import os
 import time
 
 import rclpy
-from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from std_msgs.msg import String
+from vision_pkg_interfaces.msg import Target, TargetArray
 
 END_AT = 6.0
 HOME = {"drone_1": 0.0, "drone_2": 100.0, "drone_3": 200.0}
@@ -25,13 +25,13 @@ class MultiProbe(Node):
         self.state_pubs = {
             d: self.create_publisher(Odometry, f"/{d}/state", 10) for d in HOME
         }
-        self.target_pub = self.create_publisher(PoseStamped, "/vision/target_pose", 10)
+        self.target_pub = self.create_publisher(TargetArray, "/vision/targets", 10)
         self.cmd_pub = self.create_publisher(String, "/strategy/cmd", 10)
         self.plans = []
         self.create_subscription(String, "/planning/target_pose", self.on_plan, 10)
         self.start = time.monotonic()
         self.sent = set()
-        self.create_timer(0.05, self.tick)
+        self.create_timer(0.02, self.tick)
 
     def now(self):
         return time.monotonic() - self.start
@@ -59,14 +59,23 @@ class MultiProbe(Node):
             msg.pose.pose.orientation.w = 1.0
             self.state_pubs[drone_id].publish(msg)
 
-        target = PoseStamped()
-        target.header.stamp.sec, target.header.stamp.nanosec = sec, nanosec
-        target.header.frame_id = "world"
-        target.pose.position.x = 50.0
-        target.pose.position.y = 50.0
-        target.pose.position.z = 10.0
-        target.pose.orientation.w = 1.0
-        self.target_pub.publish(target)
+        arr = TargetArray()
+        arr.header.stamp.sec, arr.header.stamp.nanosec = sec, nanosec
+        arr.header.frame_id = "world"
+        target = Target()
+        target.id = 1
+        target.class_id = Target.CLASS_MULTIROTOR
+        target.source = Target.SOURCE_HIGH
+        target.position.x = 50.0
+        target.position.y = 50.0
+        target.position.z = 10.0
+        target.confidence = 0.95
+        cov = [0.0] * 36
+        cov[0] = cov[7] = cov[14] = 1.0
+        target.covariance = cov
+        target.stamp.sec, target.stamp.nanosec = sec, nanosec
+        arr.targets.append(target)
+        self.target_pub.publish(arr)
 
         if t >= 0.5 and "track" not in self.sent:
             self.sent.add("track")
@@ -128,15 +137,21 @@ def main():
         {"drone_1": len(win(node.plans, 2.2, 2.9, "drone_1")),
          "drone_3": len(win(node.plans, 2.2, 2.9, "drone_3"))})
 
-    add("drone_3 HOVER 后停发", len(win(node.plans, 3.3, 4.1, "drone_3")) == 0,
-        f"drone_3={len(win(node.plans, 3.3, 4.1, 'drone_3'))}")
+    d3_hover_a = win(node.plans, 3.3, 4.1, "drone_3")
+    add("drone_3 切 HOVER 后持续发固定锚点",
+        len(d3_hover_a) >= 10
+        and all(p["action"] == "HOVER" and abs(p["x"] - HOME["drone_3"]) <= 0.1 for p in d3_hover_a),
+        f"drone_3={len(d3_hover_a)}, sample_action={d3_hover_a[-1]['action'] if d3_hover_a else None}")
     add("drone_1 继续发点", len(win(node.plans, 3.3, 4.1, "drone_1")) >= 5,
         f"drone_1={len(win(node.plans, 3.3, 4.1, 'drone_1'))}")
 
     add("drone_2 恢复后重新发点", len(win(node.plans, 4.6, END_AT, "drone_2")) >= 5,
         f"drone_2={len(win(node.plans, 4.6, END_AT, 'drone_2'))}")
-    add("drone_3 保持 HOVER 不发点", len(win(node.plans, 4.6, END_AT, "drone_3")) == 0,
-        f"drone_3={len(win(node.plans, 4.6, END_AT, 'drone_3'))}")
+    d3_hover_b = win(node.plans, 4.6, END_AT, "drone_3")
+    add("drone_3 保持 HOVER 固定锚点",
+        len(d3_hover_b) >= 10
+        and all(p["action"] == "HOVER" and abs(p["x"] - HOME["drone_3"]) <= 0.1 for p in d3_hover_b),
+        f"drone_3={len(d3_hover_b)}, sample_x={d3_hover_b[-1]['x'] if d3_hover_b else None}")
     ids = {p["drone_id"] for _, p in node.plans}
     add("接口 C 单 topic 只含三机 id", ids == set(HOME), ids)
     add("未知 drone_id 被忽略且节点不退出", "drone_9" not in log or len(node.plans) > 0,

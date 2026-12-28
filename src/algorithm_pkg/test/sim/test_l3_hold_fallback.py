@@ -17,7 +17,7 @@ from algorithm_pkg.algorithm_core import TargetState
 from support.params import PRODUCTION_PARAMS
 
 
-DT = 0.05
+DT = 0.02
 T_START = 100.0
 RUN_SECONDS = 5.5
 INVALID_START = 2.0
@@ -43,9 +43,9 @@ def _target(now: float, truth: tuple[float, float, float], invalid: bool) -> Tar
 def test_l3_target_invalid_holds_current_ego(measured, scenario_chart):
     """场景：TRACK；目标以 2 m/s 沿 +x 飞，2.0～3.0 s 速度变 NaN；己方在 (0,0,5) 不动。
 
-    预期：2.0 s 第 1 帧异常仍 NORMAL、不发点；2.05 s 进 NO_PLAN，适配层
-    发己方当前位置，reason=hold_no_plan_invalid；3.0 s 目标恢复后回
-    HOLDING，3.2 s 前回 NORMAL；兜底期间不发上一帧目标点。
+    预期：2.0 s 第 1 帧异常仍 NORMAL、不发点；2.08 s（第 5 帧，n_enter=5）进 NO_PLAN，适配层
+    发己方当前位置，reason=hold_no_plan_invalid；3.0 s 目标恢复后，3.04 s（n_exit=3）回
+    HOLDING，3.14 s（n_recover=8）回 NORMAL；兜底期间不发上一帧目标点。
     """
     runtime = DroneRuntime.create(PRODUCTION_PARAMS)
     records = {}
@@ -53,7 +53,7 @@ def test_l3_target_invalid_holds_current_ego(measured, scenario_chart):
     scenario_chart.configure(
         headline="L3 上一帧点兜底：目标速度变 NaN，己方有效，发固定保持点",
         subtitle="目标 2 m/s 沿 +x，2.0～3.0 s 速度 NaN；己方固定 (0,0,5)；"
-                 "第 1 帧 NORMAL，第 2 帧 L3，3.0 s 恢复。",
+                 "50 Hz（n_enter=5 / n_exit=3 / n_recover=8）。",
     )
     scenario_chart.band(
         T_START + INVALID_START,
@@ -62,14 +62,14 @@ def test_l3_target_invalid_holds_current_ego(measured, scenario_chart):
         "#F2D7C8",
     )
     scenario_chart.note(
-        "参数：生产基线 v_max=4.50、分档步长 0.225/0.38/0.62；action=TRACK；"
+        "参数：生产基线 v_max=4.50、50 Hz 分档步长 0.09/0.152/0.248；action=TRACK；"
         "己方固定 (0,0,5)。\n"
-        "2.00 s 目标速度 NaN，第 1 帧仍 NORMAL；2.05 s 进 L3，"
-        "适配层发己方当前位置；3.00 s 目标恢复，先 HOLDING 再 NORMAL。"
+        "2.00 s 目标速度 NaN，前 4 帧仍 NORMAL；2.08 s 进 L3，"
+        "适配层发己方当前位置；3.00 s 目标恢复，3.04 s HOLDING，3.14 s NORMAL。"
     )
     for event_t, label in (
         (T_START + 2.0, "目标变 NaN"),
-        (T_START + 2.05, "进 L3 兜底"),
+        (T_START + 2.08, "进 L3 兜底"),
         (T_START + 3.0, "目标恢复"),
     ):
         scenario_chart.event(event_t, label)
@@ -112,11 +112,11 @@ def test_l3_target_invalid_holds_current_ego(measured, scenario_chart):
     assert first_bad.level == "NORMAL"
     assert not should_publish(first_bad)
 
-    fallback = records[2.05][0]
+    fallback = records[2.08][0]
     assert fallback.level == "NO_PLAN"
     assert fallback.reason == "hold_no_plan_invalid"
     assert fallback.point == pytest.approx(OWN)
-    assert fallback.source_stamp == pytest.approx(102.05)
+    assert fallback.source_stamp == pytest.approx(102.08)
     assert should_publish(fallback)
 
     during = records[2.5][0]
@@ -131,19 +131,19 @@ def test_l3_target_invalid_holds_current_ego(measured, scenario_chart):
         during.point[2] - records[2.5][1][2],
     ) > 1.0
 
-    assert records[3.0][0].level == "HOLDING"
-    assert records[3.2][0].level == "NORMAL"
-    assert should_publish(records[3.2][0])
+    assert records[3.04][0].level == "HOLDING"
+    assert records[3.14][0].level == "NORMAL"
+    assert should_publish(records[3.14][0])
 
     fallback_frames = sum(
         1
         for t, (result, _) in records.items()
-        if 2.05 <= t < 3.0 and result.reason == "hold_no_plan_invalid"
+        if 2.08 <= t < 3.0 and result.reason == "hold_no_plan_invalid"
     )
-    assert fallback_frames >= 15
+    assert fallback_frames >= 40
 
     measured(
         f"2.00 s 第 1 帧 {first_bad.level}/{first_bad.reason} 不发点；"
-        f"2.05 s 进 L3，兜底 {fallback_frames} 帧发己方位置；"
-        f"3.00 s 恢复 {records[3.0][0].level}，3.20 s {records[3.2][0].level}"
+        f"2.08 s 进 L3，兜底 {fallback_frames} 帧发己方位置；"
+        f"3.04 s 恢复 {records[3.04][0].level}，3.14 s {records[3.14][0].level}"
     )

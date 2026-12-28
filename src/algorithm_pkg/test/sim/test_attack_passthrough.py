@@ -17,7 +17,7 @@ from algorithm_pkg.adapter_core import (
 )
 from support.params import PRODUCTION_PARAMS
 
-DT = 0.05
+DT = 0.02
 T_START = 100.0
 GAIN_P = 3.2
 MAX_ACC = 10.0

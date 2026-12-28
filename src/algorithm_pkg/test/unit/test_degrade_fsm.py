@@ -155,17 +155,17 @@ def test_normal_to_extrapolating_to_holding(measured):
     """场景：目标正常 5 帧后完全消失，先短暂丢失再超过外推上限。
 
     操作：前 5 帧新鲜；之后每帧 now 递增 0.05s 且没有目标。
-    输入：max_pred_age=0.5，t_extrap_max=1.0，n_enter=2。
+    输入：max_pred_age=0.5，t_extrap_max=1.0，n_enter=5。
     预期：短暂丢失时进 L1；丢失超过 1.0s 后进 L2；不会直接 L3。
     """
     fsm = DegradeFSM(PlanParams())
 
-    levels = [tick_fresh(fsm, index * 0.05) for index in range(5)]
+    levels = [tick_fresh(fsm, index * 0.02) for index in range(5)]
     assert levels[-1] is DegradeLevel.NORMAL
 
-    # 目标在 now=0.2 之后消失。
+    # 目标在 now=0.08 之后消失。
     lost_levels = [
-        tick_missing(fsm, 0.25 + index * 0.05) for index in range(21)
+        tick_missing(fsm, 0.10 + index * 0.02) for index in range(55)
     ]
 
     assert DegradeLevel.EXTRAPOLATING in lost_levels
@@ -181,20 +181,20 @@ def test_recovery_goes_through_holding_then_normal(measured):
     """场景：目标丢失到 L2 后重新出现。
 
     操作：先制造 L2，再连续喂新鲜目标。
-    输入：n_recover=3。
-    预期：异常消失先回 HOLDING 确认；连续 3 帧有效后回 NORMAL；
+    输入：n_recover=8（50 Hz 默认）。
+    预期：异常消失先回 HOLDING 确认；连续 8 帧有效后回 NORMAL；
           不会从 L2 直接跳回 NORMAL。
     """
     fsm = DegradeFSM(PlanParams())
 
     for index in range(5):
-        tick_fresh(fsm, index * 0.05)
-    for index in range(30):
-        tick_missing(fsm, 0.25 + index * 0.05)
+        tick_fresh(fsm, index * 0.02)
+    for index in range(60):
+        tick_missing(fsm, 0.10 + index * 0.02)
     assert fsm.level is DegradeLevel.HOLDING
 
     recovery_levels = [
-        tick_fresh(fsm, 1.75 + index * 0.05) for index in range(3)
+        tick_fresh(fsm, 1.30 + index * 0.02) for index in range(8)
     ]
 
     assert recovery_levels[0] is DegradeLevel.HOLDING
@@ -211,7 +211,7 @@ def test_single_frame_anomaly_does_not_flap(measured):
     """场景：目标时有时无，每次只丢 1 帧就恢复。
 
     操作：新鲜/丢失交替 10 轮。
-    输入：n_enter=2。
+    输入：n_enter=5。
     预期：级别始终 NORMAL；单帧丢失不触发 L1，输出不横跳。
     """
     fsm = DegradeFSM(PlanParams())
@@ -230,15 +230,15 @@ def test_time_reversed_target_does_not_change_level(measured):
     """场景：已进入 L1 时收到一帧时间戳倒退的目标。
 
     操作：先让 FSM 进 L1，再直接喂 TIME_REVERSED 状态。
-    输入：上一帧 stamp=0.2，坏帧 stamp=0.1。
+    输入：上一帧 stamp=0.18，坏帧 stamp=0.1。
     预期：级别仍为 L1；bad_frames/good_frames 都不增加。
     """
     fsm = DegradeFSM(PlanParams())
 
-    for index in range(5):
-        tick_fresh(fsm, index * 0.05)
-    for index in range(3):
-        tick_missing(fsm, 0.3 + index * 0.05)
+    for index in range(10):
+        tick_fresh(fsm, index * 0.02)
+    for index in range(6):
+        tick_missing(fsm, 0.20 + index * 0.02)
     assert fsm.level is DegradeLevel.EXTRAPOLATING
 
     bad_before = fsm.bad_frames
@@ -279,17 +279,18 @@ def test_ego_lost_enters_no_plan(measured):
     """场景：目标一直新鲜，但己方状态突然断流。
 
     操作：连续喂 own=None。
-    输入：n_enter=2。
-    预期：第 2 帧进入 NO_PLAN，anomaly=EGO_LOST；不会误判成目标问题。
+    输入：n_enter=5（50 Hz 默认）。
+    预期：第 5 帧进入 NO_PLAN，anomaly=EGO_LOST；不会误判成目标问题。
     """
     fsm = DegradeFSM(PlanParams())
 
     for index in range(5):
-        tick_fresh(fsm, index * 0.05)
-    levels = [tick_ego_lost(fsm, 0.25 + index * 0.05) for index in range(4)]
+        tick_fresh(fsm, index * 0.02)
+    levels = [tick_ego_lost(fsm, 0.10 + index * 0.02) for index in range(6)]
 
     assert levels[0] is DegradeLevel.NORMAL
-    assert levels[1] is DegradeLevel.NO_PLAN
+    assert levels[3] is DegradeLevel.NORMAL
+    assert levels[4] is DegradeLevel.NO_PLAN
     assert fsm.anomaly == ANOMALY_EGO_LOST
 
     measured(
@@ -302,19 +303,20 @@ def test_invalid_target_enters_no_plan(measured):
     """场景：目标位置混入 NaN，不是“过期”，不能继续外推。
 
     操作：连续喂 NaN 目标。
-    输入：n_enter=2。
-    预期：第 2 帧进入 NO_PLAN，anomaly=INVALID。
+    输入：n_enter=5（50 Hz 默认）。
+    预期：第 5 帧进入 NO_PLAN，anomaly=INVALID。
     """
     fsm = DegradeFSM(PlanParams())
 
     for index in range(5):
-        tick_fresh(fsm, index * 0.05)
+        tick_fresh(fsm, index * 0.02)
     levels = [
-        tick_invalid_target(fsm, 0.25 + index * 0.05) for index in range(3)
+        tick_invalid_target(fsm, 0.10 + index * 0.02) for index in range(6)
     ]
 
     assert levels[0] is DegradeLevel.NORMAL
-    assert levels[1] is DegradeLevel.NO_PLAN
+    assert levels[3] is DegradeLevel.NORMAL
+    assert levels[4] is DegradeLevel.NO_PLAN
     assert fsm.anomaly == ANOMALY_INVALID
 
     measured(
@@ -327,20 +329,21 @@ def test_no_plan_recovers_through_holding(measured):
     """场景：己方状态恢复后，FSM 要从 L3 经 L2 回到 L0。
 
     操作：先制造 L3，再连续喂新鲜目标和己方状态。
-    输入：n_exit=1，n_recover=3。
-    预期：第 1 帧回 HOLDING，连续 3 帧有效后回 NORMAL。
+    输入：n_exit=3，n_recover=8（50 Hz 默认）。
+    预期：连续 3 帧有效回 HOLDING，连续 8 帧有效后回 NORMAL。
     """
     fsm = DegradeFSM(PlanParams())
 
     for index in range(5):
-        tick_fresh(fsm, index * 0.05)
-    for index in range(3):
-        tick_ego_lost(fsm, 0.25 + index * 0.05)
+        tick_fresh(fsm, index * 0.02)
+    for index in range(6):
+        tick_ego_lost(fsm, 0.10 + index * 0.02)
     assert fsm.level is DegradeLevel.NO_PLAN
 
-    levels = [tick_fresh(fsm, 0.5 + index * 0.05) for index in range(3)]
+    levels = [tick_fresh(fsm, 0.30 + index * 0.02) for index in range(10)]
 
-    assert levels[0] is DegradeLevel.HOLDING
+    assert levels[0] is DegradeLevel.NO_PLAN
+    assert levels[2] is DegradeLevel.HOLDING
     assert levels[-1] is DegradeLevel.NORMAL
 
     measured(f"L3 恢复序列={[level.value for level in levels]}")
@@ -349,20 +352,20 @@ def test_no_plan_recovers_through_holding(measured):
 def test_extrapolation_timeout_moves_to_holding(measured):
     """场景：目标持续以旧时间戳存在，从外推窗口内滑到窗口外。
 
-    操作：先新鲜；再喂 age=0.6 的 STALE 目标两帧；最后喂 age=1.1。
-    输入：t_extrap_max=1.0。
-    预期：age=0.6 时进 L1；age=1.1 时进 L2。
+    操作：先新鲜；再喂 age=0.6 的 STALE 目标 5 帧；最后喂 age=1.1。
+    输入：t_extrap_max=1.0，n_enter=5。
+    预期：age=0.6..0.7 时进 L1；age=1.1 时进 L2。
     """
     fsm = DegradeFSM(PlanParams())
 
     for index in range(5):
-        tick_fresh(fsm, index * 0.05)
-    # 目标最后一次真实更新在 now=0.2；这里保持 stamp=0.2，只让 now 前进。
-    tick_stale(fsm, 0.8, 0.6)
-    tick_stale(fsm, 0.9, 0.7)
+        tick_fresh(fsm, index * 0.02)
+    # 目标最后一次真实更新在 now=0.08；保持 stamp=0.08，只让 now 前进。
+    for index in range(5):
+        tick_stale(fsm, 0.68 + index * 0.02, 0.60 + index * 0.02)
     assert fsm.level is DegradeLevel.EXTRAPOLATING
 
-    level = tick_stale(fsm, 1.3, 1.1)
+    level = tick_stale(fsm, 1.18, 1.10)
 
     assert level is DegradeLevel.HOLDING
 
@@ -380,6 +383,8 @@ def test_recovery_step_limit_tightens_then_releases(measured):
     params = PlanParams(
         max_step=1.0,
         max_step_recover=0.2,
+        n_enter=2,
+        n_recover=3,
         n_recover_step=3,
         max_pred_age=0.5,
         t_extrap_max=1.0,

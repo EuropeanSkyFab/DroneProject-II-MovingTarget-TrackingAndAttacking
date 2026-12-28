@@ -2,8 +2,8 @@
 
 订阅：
 
-- ``/vision/target_pose_cov``（``geometry_msgs/PoseWithCovarianceStamped``）：视觉目标，优先；
-- ``/vision/target_pose``（``geometry_msgs/PoseStamped``）：无协方差视觉话题，兼容回退；
+- ``/vision/targets``（``vision_pkg_interfaces/msg/TargetArray``）：视觉第二版多目标数组，
+  只过滤并消费 ``source=HIGH (1)`` 且敌方类别 ``class_id in {0, 1}`` 的目标；
 - ``/external/target_detected``（``geometry_msgs/PoseStamped``）：视觉不新鲜时兜底；
 - ``/strategy/cmd``（``std_msgs/String`` JSON）：``drone_id`` + ``action``；
 - ``/drone_<id>/state``（``nav_msgs/Odometry``）：己方 ENU 位置与源时间戳。
@@ -15,58 +15,57 @@
 
 ROS 参数（launch 里的默认值）：
 
-====================================  =========  ==========================================
-参数                                  默认值      说明
-====================================  =========  ==========================================
-``drone_ids``                         drone_1..3  必须与中枢 ``swarm_config`` 一致
-``publish_rate_hz``                   20.0       规划定时器频率，Hz
+====================================  =============  ==========================================
+参数                                  默认值          说明
+====================================  =============  ==========================================
+``drone_ids``                         drone_1..3     必须与中枢 ``swarm_config`` 一致
+``publish_rate_hz``                   50.0           规划定时器频率，Hz（50 Hz 试点）
 # ! 下面是节点兜底默认值；launch 使用当前运行值：
 # ! 4.50 / 7.60 / 12.40 m/s、9.79 m/s²、3.009 rad/s（172.4°/s）。
-# ! 速度与单帧位移已按桥接档位对齐；参数来源见 README 参数表。
-``v_max``                             6.0        兜底；launch 用 4.50
-``v_max_intercept``                   6.0        兜底；launch 用 7.60
-``v_max_attack``                      6.0        兜底；launch 用 12.40
-``a_max``                             2.0        兜底；launch 用 9.79
-``yaw_rate_max``                      1.5708     兜底；launch 用 3.009
-``t_go_max``                          8.0        最大拦截时间，s
-``max_age``                           1.0        目标采样最大年龄，s
-``max_pred_age``                      0.5        预测点最大年龄，s
-``max_speed``                         15.0       目标估计速度上限，m/s
-``min_distance``                      0.5        与目标最小距离，m
-``d_tail``                            4.0        INTERCEPT 尾随距离，m
-``min_alt``                           3.0        ATTACK 最低高度，m
-``safe_alt``                          5.0        TRACK/INTERCEPT 最低高度，m
-``max_alt``                           50.0       最高高度，m
-``max_xy``                            1000.0     水平边界，m
-``max_step``                          0.30       单帧最大跳变兜底，m；launch 用动作专用值
-``max_step_track``                    0.225      TRACK 单帧最大跳变，m；与桥接 4.5 m/s 对齐
-``max_step_intercept``                0.38       INTERCEPT 单帧最大跳变，m
-``max_step_attack``                   0.62       ATTACK 单帧最大跳变，m
-``track_lead_sec``                    0.5        TRACK 可见期前向引导时间，s
-``track_recapture_sec``               5.0        TRACK 丢失重捕获外推上限，s
-``attack_pass_distance``              20.0       ATTACK 末段穿越点启用水平距离，m
-``attack_pass_lead``                  10.0       ATTACK 末段穿越点延伸距离 L，m
-``target_timeout``                    0.5        视觉/外部源切换阈值，s
-``vision_use_covariance``             true       是否订阅带协方差的视觉话题
-``vision_cov_topic``                  cov 话题   带协方差视觉话题名
-``vision_cov_max_var``                100.0      允许的最大位置方差，m²
-``vision_cov_min_z``                  -1e-3      目标最低高度，m；1 mm 容差吸收地面投影负零
-``vision_legacy_timeout``             0.5        带协方差话题停多久后回退无协方差话题，s
-``history_sec``                       3.0        目标采样窗口，s
-``default_action``                    HOVER      未收到战术指令时的模式
-``t_extrap_max``                      1.0        P3 外推上限，s
-``n_enter``                           2          P3 进入更差级别所需帧数
-``n_exit``                            1          P3 L3→L2 所需帧数
-``n_recover``                         3          P3 回 NORMAL 所需帧数
-``max_step_recover``                  0.2        恢复第一帧跳变上限，m
-``n_recover_step``                    5          恢复期放开帧数
-``freq_anomaly_enabled``              false      是否启用丢帧率诊断
-``freq_anomaly_threshold``            0.5        丢帧率阈值
-``freq_window_size``                  20         丢帧率窗口
-``hold_point_source``                 last_valid L2 保持点来源
-``ego_timeout``                       1.0        己方状态最大年龄，s
-``target_min_alt``                    0.0        目标输入最低高度，m
-====================================  =========  ==========================================
+# ! 速度与 50 Hz 单帧位移已按桥接档位对齐；参数来源见 README 参数表。
+``v_max``                             6.0            兜底；launch 用 4.50
+``v_max_intercept``                   6.0            兜底；launch 用 7.60
+``v_max_attack``                      6.0            兜底；launch 用 12.40
+``a_max``                             2.0            兜底；launch 用 9.79
+``yaw_rate_max``                      1.5708         兜底；launch 用 3.009
+``t_go_max``                          8.0            最大拦截时间，s
+``max_age``                           1.0            目标采样最大年龄，s
+``max_pred_age``                      0.5            预测点最大年龄，s；launch 用 0.45
+``max_speed``                         15.0           目标估计速度上限，m/s
+``min_distance``                      0.5            与目标最小距离，m
+``d_tail``                            4.0            INTERCEPT 尾随距离，m
+``min_alt``                           3.0            ATTACK 最低高度，m
+``safe_alt``                          5.0            TRACK/INTERCEPT 最低高度，m
+``max_alt``                           50.0           最高高度，m
+``max_xy``                            1000.0         水平边界，m
+``max_step``                          0.12           50 Hz 单帧最大跳变兜底，m
+``max_step_track``                    0.09           50 Hz 下 TRACK 单帧最大跳变，m（4.5 m/s）
+``max_step_intercept``                0.152          50 Hz 下 INTERCEPT 单帧最大跳变，m（7.6 m/s）
+``max_step_attack``                   0.248          50 Hz 下 ATTACK 单帧最大跳变，m（12.4 m/s）
+``track_lead_sec``                    0.5            TRACK 可见期前向引导时间，s
+``track_recapture_sec``               5.0            TRACK 丢失重捕获外推上限，s
+``attack_pass_distance``              20.0           ATTACK 末段穿越点启用水平距离，m
+``attack_pass_lead``                  10.0           ATTACK 末段穿越点延伸距离 L，m
+``target_timeout``                    0.5            视觉/外部源切换阈值，s
+``vision_topic``                      /vision/targets 视觉第二版多目标话题名
+``vision_max_var``                    100.0          允许的最大位置方差，m²
+``vision_min_z``                      -1e-3          目标最低高度，m；1 mm 容差吸收地面负零
+``vision_min_confidence``             0.0            HIGH 敌方目标最低置信度，[0, 1]
+``history_sec``                       3.0            目标采样窗口，s
+``default_action``                    HOVER          未收到战术指令时的模式
+``t_extrap_max``                      1.0            P3 外推上限，s
+``n_enter``                           5              50 Hz 下 P3 进入更差级别所需帧数（0.10 s）
+``n_exit``                            3              50 Hz 下 P3 L3→L2 所需帧数（≈0.06 s）
+``n_recover``                         8              50 Hz 下 P3 回 NORMAL 所需帧数（≈0.16 s）
+``max_step_recover``                  0.08           50 Hz 下恢复第一帧跳变上限，m
+``n_recover_step``                    13             50 Hz 下恢复期放开帧数（≈0.26 s）
+``freq_anomaly_enabled``              false          是否启用丢帧率诊断
+``freq_anomaly_threshold``            0.5            丢帧率阈值
+``freq_window_size``                  20             丢帧率窗口
+``hold_point_source``                 last_valid     L2 保持点来源
+``ego_timeout``                       1.0            己方状态最大年龄，s
+``target_min_alt``                    0.0            目标输入最低高度，m
+====================================  =============  ==========================================
 """
 
 from __future__ import annotations
@@ -77,15 +76,17 @@ from math import isfinite
 from typing import Dict, Optional
 
 import rclpy
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from std_msgs.msg import String
+from vision_pkg_interfaces.msg import TargetArray
 
 from algorithm_pkg.adapter_core import (
     DroneRuntime,
     TargetBuffer,
+    VisionTargetFeed,
     choose_target,
     level_transition,
     payload,
@@ -99,7 +100,7 @@ from algorithm_pkg.plan_types import (
     mode_after_command,
 )
 from algorithm_pkg.validators import CmdCode, validate_cmd
-from algorithm_pkg.vision_gate import legacy_vision_allowed, validate_vision_sample
+from algorithm_pkg.vision_gate import VisionTargetCandidate
 
 
 @dataclass(frozen=True)
@@ -134,7 +135,7 @@ class AlgorithmNode(Node):
             ).value
         ]
         self._publish_rate_hz = float(
-            self.declare_parameter("publish_rate_hz", 20.0).value
+            self.declare_parameter("publish_rate_hz", 50.0).value
         )
         self._max_age = float(self.declare_parameter("max_age", 1.0).value)
         self._max_speed = float(self.declare_parameter("max_speed", 15.0).value)
@@ -148,41 +149,35 @@ class AlgorithmNode(Node):
             self.declare_parameter("default_action", "HOVER").value
         ).strip().upper()
 
-        # 视觉兼容参数：带协方差话题优先，无协方差话题在超时后回退。
-        self._vision_use_covariance = bool(
-            self.declare_parameter("vision_use_covariance", True).value
+        # 视觉第二版接口 A：/vision/targets (vision_pkg_interfaces/TargetArray)。
+        self._vision_topic = str(
+            self.declare_parameter("vision_topic", "/vision/targets").value
         )
-        self._vision_cov_topic = str(
-            self.declare_parameter(
-                "vision_cov_topic", "/vision/target_pose_cov"
-            ).value
+        self._vision_max_var = float(
+            self.declare_parameter("vision_max_var", 100.0).value
         )
-        self._vision_cov_max_var = float(
-            self.declare_parameter("vision_cov_max_var", 100.0).value
+        self._vision_min_z = float(
+            self.declare_parameter("vision_min_z", -1e-3).value
         )
-        self._vision_cov_min_z = float(
-            self.declare_parameter("vision_cov_min_z", -1e-3).value
+        self._vision_min_confidence = float(
+            self.declare_parameter("vision_min_confidence", 0.0).value
         )
-        self._vision_legacy_timeout = float(
-            self.declare_parameter("vision_legacy_timeout", 0.5).value
-        )
-        self._last_vision_cov_seen: Optional[float] = None
 
-        # ! max_step 默认 0.30 = 宪章 V_max 6.0 m/s × 0.05s。
+        # ! max_step 默认 0.12 = 50 Hz 等效（原 20 Hz 0.30 ÷ 2.5）。
         # ! 0 仍保留为“不限幅”的兼容入口；联调/交付不要用 0。
-        max_step_value = float(self.declare_parameter("max_step", 0.30).value)
+        max_step_value = float(self.declare_parameter("max_step", 0.12).value)
         max_step = max_step_value if max_step_value > 0.0 else None
 
-        # 按动作分档的单帧位移上限；0 仍表示不限幅。
-        # TRACK 与桥接常规档 4.5 m/s（0.225 × 20 Hz）对齐。
+        # 按动作分档的 50 Hz 单帧位移上限；0 仍表示不限幅。
+        # TRACK 与桥接常规档 4.5 m/s（0.09 × 50 Hz）对齐。
         step_track = float(
-            self.declare_parameter("max_step_track", 0.225).value
+            self.declare_parameter("max_step_track", 0.09).value
         )
         step_intercept = float(
-            self.declare_parameter("max_step_intercept", 0.38).value
+            self.declare_parameter("max_step_intercept", 0.152).value
         )
         step_attack = float(
-            self.declare_parameter("max_step_attack", 0.62).value
+            self.declare_parameter("max_step_attack", 0.248).value
         )
         max_step_track = step_track if step_track > 0.0 else None
         max_step_intercept = step_intercept if step_intercept > 0.0 else None
@@ -221,14 +216,14 @@ class AlgorithmNode(Node):
             t_extrap_max=float(
                 self.declare_parameter("t_extrap_max", 1.0).value
             ),
-            n_enter=int(self.declare_parameter("n_enter", 2).value),
-            n_exit=int(self.declare_parameter("n_exit", 1).value),
-            n_recover=int(self.declare_parameter("n_recover", 3).value),
+            n_enter=int(self.declare_parameter("n_enter", 5).value),
+            n_exit=int(self.declare_parameter("n_exit", 3).value),
+            n_recover=int(self.declare_parameter("n_recover", 8).value),
             max_step_recover=float(
-                self.declare_parameter("max_step_recover", 0.2).value
+                self.declare_parameter("max_step_recover", 0.08).value
             ),
             n_recover_step=int(
-                self.declare_parameter("n_recover_step", 5).value
+                self.declare_parameter("n_recover_step", 13).value
             ),
             freq_anomaly_enabled=bool(
                 self.declare_parameter("freq_anomaly_enabled", False).value
@@ -263,6 +258,13 @@ class AlgorithmNode(Node):
         )
 
         self._vision = TargetBuffer(history_sec=self._history_sec)
+        self._vision_feed = VisionTargetFeed(
+            buffer=self._vision,
+            max_var=self._vision_max_var,
+            min_z=self._vision_min_z,
+            max_z=self._params.max_alt,
+            min_confidence=self._vision_min_confidence,
+        )
         self._external = TargetBuffer(history_sec=self._history_sec)
         self._states: Dict[str, StateSnapshot] = {}
         self._modes: Dict[str, str] = {
@@ -275,18 +277,11 @@ class AlgorithmNode(Node):
         self._plan_pubs: Dict[str, object] = {}
 
         self.create_subscription(
-            PoseStamped,
-            "/vision/target_pose",
-            self._on_vision,
+            TargetArray,
+            self._vision_topic,
+            self._on_vision_targets,
             10,
         )
-        if self._vision_use_covariance:
-            self.create_subscription(
-                PoseWithCovarianceStamped,
-                self._vision_cov_topic,
-                self._on_vision_cov,
-                10,
-            )
         self.create_subscription(
             PoseStamped,
             "/external/target_detected",
@@ -323,67 +318,51 @@ class AlgorithmNode(Node):
     # ------------------------------------------------------------------
     # 订阅回调：只做消息→纯 Python 输入的搬运
     # ------------------------------------------------------------------
-    def _on_vision(self, msg: PoseStamped) -> None:
-        """接收无协方差视觉话题；带协方差话题在线时由新回调负责。"""
+    def _on_vision_targets(self, msg: TargetArray) -> None:
+        """接收 ``/vision/targets`` 多目标数组；仅消费高精确认的敌方目标。"""
         now = self._now()
-        if not legacy_vision_allowed(
-            now, self._last_vision_cov_seen, self._vision_legacy_timeout
-        ):
-            return
-        point = (
-            float(msg.pose.position.x),
-            float(msg.pose.position.y),
-            float(msg.pose.position.z),
-        )
-        problem = self._vision.offer(self._stamp_of(msg), point, now)
-        if problem is not None:
-            self.get_logger().warn(
-                f"丢弃视觉帧：{problem}",
-                throttle_duration_sec=1.0,
+        candidates = [
+            VisionTargetCandidate(
+                target_id=int(item.id),
+                class_id=int(item.class_id),
+                source=int(item.source),
+                position=(
+                    float(item.position.x),
+                    float(item.position.y),
+                    float(item.position.z),
+                ),
+                velocity=(
+                    float(item.velocity.x),
+                    float(item.velocity.y),
+                    float(item.velocity.z),
+                ),
+                covariance=item.covariance,
+                confidence=float(item.confidence),
+                stamp=self._time_to_sec(item.stamp),
             )
+            for item in msg.targets
+        ]
+        selected, problem, reject_counts = self._vision_feed.ingest(
+            candidates, now
+        )
+        self._vision = self._vision_feed.buffer
 
-    def _on_vision_cov(self, msg: PoseWithCovarianceStamped) -> None:
-        """接收带协方差的视觉目标；先过协方差和测距模式门。"""
-        now = self._now()
-        # 带协方差话题刚接上或从无协方差话题回退后恢复：清掉无协方差
-        # 话题留下的采样，避免缓存点在第一帧混进来、再按 max_age 继续用一秒。
-        previous = self._last_vision_cov_seen
-        if (
-            previous is None
-            or not (
-                0.0 <= now - previous <= self._vision_legacy_timeout
-            )
-        ):
-            self._vision = TargetBuffer(history_sec=self._history_sec)
-        # 只要带协方差话题还在发，无协方差话题就不覆盖；即使这一帧被门拒绝。
-        self._last_vision_cov_seen = now
-
-        pose = msg.pose.pose
-        point = (
-            float(pose.position.x),
-            float(pose.position.y),
-            float(pose.position.z),
-        )
-        mode = float(pose.orientation.w)
-        ok, reason = validate_vision_sample(
-            point,
-            msg.pose.covariance,
-            mode,
-            self._vision_cov_max_var,
-            self._vision_cov_min_z,
-            self._params.max_alt,
-        )
-        if not ok:
-            self.get_logger().warn(
-                f"丢弃带协方差的视觉帧：{reason}，mode={mode:.1f}",
-                throttle_duration_sec=1.0,
-            )
+        if selected is None:
+            anomaly_reasons = {
+                key: count
+                for key, count in reject_counts.items()
+                if key not in ("not_high_source", "own_uav_ignored", "not_enemy")
+            }
+            if anomaly_reasons:
+                self.get_logger().warn(
+                    f"丢弃视觉目标候选：{anomaly_reasons}",
+                    throttle_duration_sec=1.0,
+                )
             return
 
-        problem = self._vision.offer(self._stamp_of(msg), point, now)
         if problem is not None:
             self.get_logger().warn(
-                f"丢弃带协方差的视觉帧：{problem}",
+                f"丢弃视觉目标帧：{problem} (id={selected.target_id})",
                 throttle_duration_sec=1.0,
             )
 
@@ -570,11 +549,14 @@ class AlgorithmNode(Node):
     # 工具
     # ------------------------------------------------------------------
     @staticmethod
-    def _stamp_of(msg) -> float:
+    def _time_to_sec(stamp_msg) -> float:
+        """把 ROS ``builtin_interfaces/Time`` 转成秒。"""
+        return float(stamp_msg.sec) + float(stamp_msg.nanosec) * 1e-9
+
+    @classmethod
+    def _stamp_of(cls, msg) -> float:
         """把 ROS 消息头时间戳转成秒。"""
-        return float(msg.header.stamp.sec) + float(
-            msg.header.stamp.nanosec
-        ) * 1e-9
+        return cls._time_to_sec(msg.header.stamp)
 
     def _now(self) -> float:
         """当前 ROS 时钟，秒。"""

@@ -183,8 +183,8 @@ cd /ws
 # 首次或依赖变化后
 rosdep install --from-paths src --ignore-src -r -y
 
-# 只编算法包（改算法时最快）
-colcon build --packages-select algorithm_pkg --symlink-install
+# 只编算法包及视觉接口包
+colcon build --packages-select vision_pkg_interfaces algorithm_pkg --symlink-install
 source install/setup.bash
 
 # 全量编译（联调前/交付前）
@@ -349,9 +349,9 @@ Humble 是 Python 3.10。不要用 3.11/3.12 才有的语法：
 
 ### 5.3 消息与话题
 
-- 只用标准消息：`std_msgs/String`、`geometry_msgs/PoseStamped`、`nav_msgs/Odometry`、`sensor_msgs/*`、`diagnostic_msgs/*`。
+- 标准消息：`std_msgs/String`、`geometry_msgs/PoseStamped`、`nav_msgs/Odometry`、`sensor_msgs/*`、`diagnostic_msgs/*`。
+- 视觉接口包 `vision_pkg_interfaces`（`TargetArray` / `Target`）属于自定义 `.msg`，必须在 Humble 容器里重新 `colcon build` 生成，不能复用其它发行版的 `install/`。
 - 包名可以叫 `algorithm_pkg`，但公共话题 `/planning/target_pose` **不能改**。
-- 新增自定义 `.msg` 必须在 Humble 容器里重新 `colcon build` 生成，不能复用其它发行版的 `install/`。
 
 ### 5.4 numpy / OpenCV / cv_bridge
 
@@ -393,7 +393,7 @@ src/algorithm_pkg/
 
 | 话题 | 类型 | 用途 |
 |---|---|---|
-| `/vision/target_pose` | `geometry_msgs/PoseStamped` | 视觉目标，优先使用 |
+| `/vision/targets` | `vision_pkg_interfaces/TargetArray` | 视觉第二版多目标，过滤 `source=HIGH` 敌方目标 |
 | `/external/target_detected` | `geometry_msgs/PoseStamped` | 外部检测，视觉不新鲜时兜底 |
 | `/strategy/cmd` | `std_msgs/String` JSON | `drone_id` + `action`，决定本机模式 |
 | `/drone_<id>/state` | `nav_msgs/Odometry` | 己方 ENU 位置 |
@@ -416,7 +416,7 @@ src/algorithm_pkg/
 ### 6.3 与其它包的关系
 
 - 与 `center_node_pkg`：算法只发 `/planning/target_pose`；中枢负责状态机、限幅、防撞、`/{drone_id}/fmu/in/trajectory_setpoint`。算法不直接发飞控话题。
-- 与 `vision_pkg`：算法只订阅 `/vision/target_pose`，不直接读相机。
+- 与 `vision_pkg`：算法订阅 `/vision/targets`（`vision_pkg_interfaces/TargetArray`），不直接读相机。
 - 与 `flight_ctrl_pkg`：飞控桥接消费中枢的 `/{drone_id}/fmu/in/trajectory_setpoint`、`/{drone_id}/action`，不直接消费算法话题。
 - 与 `mock_nodes`：`mock_plan_node.py` 可以继续作为无算法节点时的假规划源；接上 `algorithm_node` 后不要同时启动两个规划源，避免同一话题互相覆盖。
 
@@ -435,7 +435,8 @@ src/algorithm_pkg/
 | `target_timeout` | 0.5 | 视觉/外部源切换阈值，s |
 | `ego_timeout` | 1.0 | 己方状态超时，s |
 | `default_action` | HOVER | 未收到战术指令时的模式 |
-| `max_step` | 0.30 | 单帧最大跳变兜底，m；分档默认为 `0.225 / 0.38 / 0.62`，0 表示不限制 |
+| `publish_rate_hz` | 50.0 | 规划定时器频率，Hz（50 Hz 试点） |
+| `max_step` | 0.12 | 50 Hz 单帧最大跳变兜底，m；分档默认为 `0.09 / 0.152 / 0.248`，0 表示不限制 |
 | `track_lead_sec` | 0.5 | TRACK 可见态前向引导时间，s |
 | `track_recapture_sec` | 5.0 | TRACK 丢失后重捕获外推最大窗口，s |
 
@@ -465,12 +466,12 @@ src/algorithm_pkg/
 
 - [ ] `docker inspect` 确认工作区挂载到 `/ws`，不是空目录
 - [ ] `source /opt/ros/humble/setup.bash` 后 `python3 --version` 是 3.10
-- [ ] `rm -rf build install log` 后从零 `colcon build` 成功
+- [ ] `rm -rf build install log` 后从零 `colcon build` 成功（含 `vision_pkg_interfaces`）
 - [ ] `rosdep install --from-paths src --ignore-src -r -y` 无报错
-- [ ] `PYTHONPATH=src/algorithm_pkg python3 -m pytest -q src/algorithm_pkg/test` 全部通过
-- [ ] `colcon test --packages-select algorithm_pkg` 全部通过
+- [ ] `PYTHONPATH=src/algorithm_pkg python3 -m pytest -q src/algorithm_pkg/test` 全部通过（302 passed）
+- [ ] `colcon test --packages-select algorithm_pkg` 全部通过（302 tests）
 - [ ] `ros2 launch algorithm_pkg algorithm.launch.py` 能启动
-- [ ] 发 `TAKEOFF` + `TRACK` 后 `/planning/target_pose` 有 JSON，字段/时间戳/z 范围正确
+- [ ] 发 `TAKEOFF` + `TRACK` 后 `/planning/target_pose` 以 50 Hz 输出 JSON，字段/时间戳/z 范围正确
 - [ ] 没有写死 `/opt/ros/jazzy`、`/home/xxx` 等主机路径
 - [ ] 没有使用 Python 3.11/3.12 语法
 - [ ] 保存容器内 build/test 日志和 launch 截图作为交付证据

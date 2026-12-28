@@ -44,33 +44,46 @@ def test_l2_anchor_holds_entry_position(measured):
     assert first.level == "NORMAL"
     assert not should_publish(first)
 
-    second = plan_drone(runtime, "TRACK", own, None, 100.05, 100.05, PARAMS)
-    assert second.level == "HOLDING"
-    assert second.point == pytest.approx(own)
-    assert second.reason == "hold_fixed_anchor"
+    for index in range(1, 5):
+        plan_drone(
+            runtime,
+            "TRACK",
+            own,
+            None,
+            100.0 + 0.02 * index,
+            100.0 + 0.02 * index,
+            PARAMS,
+        )
+
+    holding = plan_drone(runtime, "TRACK", own, None, 100.10, 100.10, PARAMS)
+    assert holding.level == "HOLDING"
+    assert holding.point == pytest.approx(own)
+    assert holding.reason == "hold_fixed_anchor"
 
     moved = (14.0, 20.0, 5.0)
-    third = plan_drone(runtime, "TRACK", moved, None, 100.10, 100.10, PARAMS)
-    assert third.point == pytest.approx(own)
-    assert third.source_stamp == pytest.approx(100.10)
+    later = plan_drone(runtime, "TRACK", moved, None, 100.12, 100.12, PARAMS)
+    assert later.point == pytest.approx(own)
+    assert later.source_stamp == pytest.approx(100.12)
 
     measured(
-        f"L2 锚点 {second.point}；己方漂到 {moved} 后发点仍是 {third.point}"
+        f"L2 锚点 {holding.point}；己方漂到 {moved} 后发点仍是 {later.point}"
     )
 
 
 def test_l3_anchor_holds_first_fallback_position(measured):
     """场景：TRACK 目标速度 NaN；己方从 (10,20,5) 漂到 (14,20,5)。
 
-    预期：第 2 帧进 L3，锚点取 (10,20,5)；第 3 帧己方已移动，发点仍是
-    (10,20,5)，reason=hold_no_plan_invalid。
+    预期：第 5 帧（n_enter=5）进 L3，锚点取 (10,20,5)；第 6 帧己方已移动，
+    发点仍是 (10,20,5)，reason=hold_no_plan_invalid。
     """
     runtime = DroneRuntime.create(PARAMS)
     own = (10.0, 20.0, 5.0)
 
-    plan_drone(runtime, "TRACK", own, _invalid_target(100.0), 100.0, 100.0, PARAMS)
+    for index in range(4):
+        t = 100.0 + 0.02 * index
+        plan_drone(runtime, "TRACK", own, _invalid_target(t), t, t, PARAMS)
     fallback = plan_drone(
-        runtime, "TRACK", own, _invalid_target(100.05), 100.05, 100.05, PARAMS
+        runtime, "TRACK", own, _invalid_target(100.08), 100.08, 100.08, PARAMS
     )
     assert fallback.level == "NO_PLAN"
     assert fallback.reason == "hold_no_plan_invalid"

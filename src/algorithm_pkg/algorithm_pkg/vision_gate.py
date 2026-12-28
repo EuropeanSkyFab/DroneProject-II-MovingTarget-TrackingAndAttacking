@@ -1,7 +1,8 @@
-"""算法侧视觉输入门：协方差、测距模式和话题回退。"""
+"""算法侧视觉输入门：/vision/targets 多目标过滤、校验与选源（纯 Python，不依赖 ROS）。"""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from math import isfinite
 from typing import Optional, Sequence
 
@@ -9,56 +10,83 @@ from algorithm_pkg.algorithm_core import normalize_ground_z
 
 Vec3 = tuple[float, float, float]
 
-# 视觉包约定的两种测距模式：1.0=地面投影，0.5=尺寸估距。
-VISION_MODES = (1.0, 0.5)
+# 与 vision_pkg_interfaces/msg/Target.msg 对齐的常量（不直接 import ROS 消息以保纯 Python 单测）。
+TARGET_CLASS_FIXED_WING = 0
+TARGET_CLASS_MULTIROTOR = 1
+TARGET_CLASS_OWN_UAV = 2
+TARGET_CLASS_UNKNOWN = 3
+ENEMY_CLASS_IDS = (TARGET_CLASS_FIXED_WING, TARGET_CLASS_MULTIROTOR)
+
+TARGET_SOURCE_OMNI = 0
+TARGET_SOURCE_HIGH = 1
+
+
+@dataclass(frozen=True)
+class VisionTargetCandidate:
+    """从 ``vision_pkg_interfaces/msg/Target`` 解包后的纯 Python 候选目标。"""
+
+    target_id: int
+    class_id: int
+    source: int
+    position: Vec3
+    velocity: Vec3 = (0.0, 0.0, 0.0)
+    covariance: Optional[Sequence[float]] = None
+    confidence: float = 1.0
+    stamp: float = 0.0
 
 
 def _finite_vec(point: Optional[Vec3]) -> bool:
     if point is None:
         return False
     try:
-        return len(point) == 3 and all(isfinite(value) for value in point)
+        return len(point) == 3 and all(isfinite(float(value)) for value in point)
     except TypeError:
         return False
 
 
-def validate_vision_sample(
-    position: Optional[Vec3],
-    covariance: Optional[Sequence[float]],
-    mode: float,
+def validate_vision_target(
+    candidate: VisionTargetCandidate,
     max_var: float = 100.0,
     min_z: float = -1e-3,
     max_z: float = 50.0,
+    min_confidence: float = 0.0,
 ) -> tuple[bool, str]:
-    """检查一帧带协方差的视觉消息能不能进目标缓存。
+    """检查 ``/vision/targets`` 中的单个目标能否进入规划缓存。
 
-    Args:
-        position: 目标 ENU 位置，米。
-        covariance: 36 元素行优先协方差；只检查 x/y/z 三个对角元。
-        mode: ``orientation.w``，1.0=地面投影，0.5=尺寸估距。
-        max_var: 允许的最大位置方差，米²。
-        min_z: 允许的最低目标高度，米；默认 ``-1e-3``（1 mm 容差，吸收负零）。
-        max_z: 允许的最高目标高度，米。
-
-    Returns:
-        ``(ok, reason)``；``ok=False`` 时不要写进 ``TargetBuffer``。
+    规则（对齐《课题二内部接口规范》接口 A）：
+    - 仅接收 ``source == SOURCE_HIGH (1)`` 的高精确认目标，拒绝 ``OMNI (0)``；
+    - 仅接收敌方类别 ``class_id in {0, 1}``，严禁将 ``OWN_UAV (2)`` 或 ``UNKNOWN (3)`` 当目标；
+    - 位置有限且高度在 ``[min_z, max_z]`` 内（先归零地面负浮点零）；
+    - 置信度在 ``[min_confidence, 1.0]`` 内，6×6 位置协方差对角元非负、有限且 ``<= max_var``。
     """
-    if not _finite_vec(position):
+    if candidate.source != TARGET_SOURCE_HIGH:
+        return False, "not_high_source"
+    if candidate.class_id == TARGET_CLASS_OWN_UAV:
+        return False, "own_uav_ignored"
+    if candidate.class_id not in ENEMY_CLASS_IDS:
+        return False, "not_enemy"
+    if not _finite_vec(candidate.position):
         return False, "position_non_finite"
-
-    if not any(abs(float(mode) - item) <= 1e-6 for item in VISION_MODES):
-        return False, "unknown_distance_mode"
     if not isfinite(max_var) or max_var <= 0.0:
         return False, "bad_max_var"
     if not isfinite(min_z) or not isfinite(max_z) or min_z > max_z:
         return False, "bad_z_range"
+    if not isfinite(min_confidence) or not (0.0 <= min_confidence <= 1.0):
+        return False, "bad_min_confidence"
 
-    # ! 地面投影射线求交可能产出 -8.88e-16 等负浮点零；比较前先归零，
-    # ! 避免即使显式传 min_z=0.0 时也被误判为 z_out_of_range。
-    z = normalize_ground_z(float(position[2]))
+    # ! 地面投影或几何解算可能产出 -8.88e-16 等负浮点零；比较前先归零，
+    # ! 避免显式传 min_z=0.0 时被误判为 z_out_of_range。
+    z = normalize_ground_z(float(candidate.position[2]))
     if z < min_z or z > max_z:
         return False, "z_out_of_range"
 
+    confidence = float(candidate.confidence)
+    if not isfinite(confidence) or not (0.0 <= confidence <= 1.0):
+        return False, "confidence_invalid"
+    if confidence < min_confidence:
+        return False, "confidence_too_low"
+
+    covariance = candidate.covariance
     if covariance is None:
         return False, "covariance_missing"
     try:
@@ -76,18 +104,50 @@ def validate_vision_sample(
     return True, "ok"
 
 
-def legacy_vision_allowed(
-    now: float,
-    last_cov_seen: Optional[float],
-    timeout: float,
-) -> bool:
-    """无协方差 ``PoseStamped`` 视觉帧现在能不能用。
+def select_vision_target(
+    candidates: Sequence[VisionTargetCandidate],
+    *,
+    max_var: float = 100.0,
+    min_z: float = -1e-3,
+    max_z: float = 50.0,
+    min_confidence: float = 0.0,
+    preferred_id: Optional[int] = None,
+) -> tuple[Optional[VisionTargetCandidate], dict[str, int]]:
+    """从一组视觉候选中选出一个有效敌方目标。
 
-    带协方差话题只要还在发（包括被协方差门拒绝的帧），无协方差话题就
-    不覆盖；带协方差话题停了超过 ``timeout`` 才回退无协方差话题。
+    优先选最新采集时刻（``stamp`` 最大）；同帧多目标时若上帧已跟踪的
+    ``preferred_id``（``>= 0``）仍在有效敌方高精目标中则保持跟踪，否则取
+    ``confidence`` 最高者。
     """
-    if last_cov_seen is None:
-        return True
-    elapsed = now - last_cov_seen
-    # 时钟回跳时不要把无协方差话题永久锁死。
-    return elapsed > timeout or elapsed < 0.0
+    best: Optional[VisionTargetCandidate] = None
+    best_key: Optional[tuple[float, int, float, int]] = None
+    reject_counts: dict[str, int] = {}
+
+    for candidate in candidates:
+        ok, reason = validate_vision_target(
+            candidate,
+            max_var=max_var,
+            min_z=min_z,
+            max_z=max_z,
+            min_confidence=min_confidence,
+        )
+        if not ok:
+            reject_counts[reason] = reject_counts.get(reason, 0) + 1
+            continue
+
+        is_preferred = (
+            1
+            if (preferred_id is not None and preferred_id >= 0 and candidate.target_id == preferred_id)
+            else 0
+        )
+        key = (
+            float(candidate.stamp),
+            is_preferred,
+            float(candidate.confidence),
+            int(candidate.target_id),
+        )
+        if best_key is None or key > best_key:
+            best = candidate
+            best_key = key
+
+    return best, reject_counts

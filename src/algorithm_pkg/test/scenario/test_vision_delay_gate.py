@@ -1,6 +1,6 @@
 """视觉延迟门禁：0.45 s 门限、0.50/0.55 s 进 L1、1.5 s 进 L2。
 
-固定延迟保留源时间戳，等价于目标流晚 0.5 s 到达。用例按 20 Hz 跑完整
+固定延迟保留源时间戳，等价于目标流晚 0.5 s 到达。用例按 50 Hz 跑完整
 ROS 链路，出证据图；不接 Gazebo，也不改正式节点。
 """
 
@@ -18,7 +18,7 @@ from support.vision_mock import MockVision
 from support.params import PRODUCTION_PARAMS
 
 
-DT = 0.05
+DT = 0.02
 T_START = 100.0
 RUN_SECONDS = 5.0
 WARMUP = 0.4
@@ -67,7 +67,7 @@ def _run_case(delay: float, scenario_chart) -> list[dict]:
     scenario_chart.configure(
         headline=headline,
         subtitle="目标流固定延迟，保留源头 stamp；预热 0.4 s 后统计；"
-                 "action=TRACK，20 Hz。",
+                 "action=TRACK，50 Hz。",
     )
     scenario_chart.band(
         T_START,
@@ -76,7 +76,7 @@ def _run_case(delay: float, scenario_chart) -> list[dict]:
         "#E8E8E8",
     )
     scenario_chart.note(
-        "参数：生产基线 v_max=4.50、分档步长 0.225/0.38/0.62、"
+        "参数：生产基线 v_max=4.50、50 Hz 分档步长 0.09/0.152/0.248、"
         "max_pred_age=0.45、t_extrap_max=1.0、track_recapture=5.0；action=TRACK。\n"
         "延迟保留源头 stamp；预热 0.4 s 后才计入统计。"
     )
@@ -171,9 +171,9 @@ def test_vision_delay_050s_over_threshold(measured, scenario_chart):
 
 
 def test_vision_delay_055s_enters_l1(measured, scenario_chart):
-    """场景：目标流固定晚 0.55 s 到达，20 Hz 跑 5 s，TRACK。
+    """场景：目标流固定晚 0.55 s 到达，50 Hz 跑 5 s，TRACK。
 
-    预期：超过 max_pred_age 0.45 s，连续 2 帧后进 L1 外推；不出现 L2；
+    预期：超过 max_pred_age 0.45 s，连续 5 帧后进 L1 外推；不出现 L2；
     外推点仍发布，预测误差 <=1 m。
     """
     records = _post_warmup(_run_case(0.55, scenario_chart))
@@ -192,7 +192,7 @@ def test_vision_delay_055s_enters_l1(measured, scenario_chart):
 
 
 def test_vision_delay_150s_enters_l2(measured, scenario_chart):
-    """场景：目标流固定晚 1.5 s 到达，20 Hz 跑 5 s，TRACK。
+    """场景：目标流固定晚 1.5 s 到达，50 Hz 跑 5 s，TRACK。
 
     预期：超过 t_extrap_max 1.0 s，级别进入 L2（HOLDING），但仍在 TRACK
     重捕获上限 5.0 s 内，继续沿外推引导方向发点（track_recapture_point），
@@ -205,7 +205,7 @@ def test_vision_delay_150s_enters_l2(measured, scenario_chart):
     assert "NO_PLAN" not in levels
     assert records[-1]["level"] == "HOLDING"
     assert records[-1]["reason"] == "track_recapture_point"
-    assert records[-1]["point"] == pytest.approx((0.225, 0.0, 5.0))
+    assert records[-1]["point"] == pytest.approx((0.09, 0.0, 5.0))
     assert all(record["point"] is not None for record in records)
 
     measured(

@@ -72,14 +72,14 @@ class PlanParams:
         t_extrap_max: P3 允许用 CV 外推继续追的时间上限，秒。
             目标年龄在 ``(max_pred_age, t_extrap_max]`` 内进 L1，
             超过进 L2；默认 1.0 s，待联调确认。
-        n_enter: 连续多少帧异常才进入更差的降级级别；默认 2 帧，待确认。
-        n_exit: 从 L3 恢复到 L2 所需的连续有效帧数；默认 1 帧，待确认。
-        n_recover: 从降级状态回到 L0 所需的连续有效帧数；默认 3 帧
-            （20Hz 下 0.15 s），待确认。
+        n_enter: 连续多少帧异常才进入更差的降级级别；50 Hz 下默认 5 帧（0.10 s）。
+        n_exit: 从 L3 恢复到 L2 所需的连续有效帧数；50 Hz 下默认 3 帧（≈0.06 s）。
+        n_recover: 从降级状态回到 L0 所需的连续有效帧数；50 Hz 下默认 8 帧
+            （≈0.16 s）。
         max_step_recover: 恢复期第一帧临时收紧的单帧位移，米；
-            None 表示不额外收紧。默认 0.2 m/帧（20Hz 下约 4 m/s），待确认。
+            None 表示不额外收紧。50 Hz 下默认 0.08 m/帧（约 4 m/s）。
         n_recover_step: 恢复期逐步放开 ``max_step`` 所用的帧数；
-            默认 5 帧，待确认。
+            50 Hz 下默认 13 帧（≈0.26 s）。
         freq_anomaly_enabled: 是否启用目标丢帧率检测；默认关闭。
         freq_anomaly_threshold: 丢帧率阈值，0～1；默认 0.5，待确认。
         freq_window_size: 丢帧率统计窗口（帧数）；默认 20。
@@ -127,11 +127,11 @@ class PlanParams:
     # 的“降级生存法则”调整；
     # 不要在降级代码里再写死这些数字。
     t_extrap_max: float = 1.0
-    n_enter: int = 2
-    n_exit: int = 1
-    n_recover: int = 3
-    max_step_recover: Optional[float] = 0.2
-    n_recover_step: int = 5
+    n_enter: int = 5
+    n_exit: int = 3
+    n_recover: int = 8
+    max_step_recover: Optional[float] = 0.08
+    n_recover_step: int = 13
     freq_anomaly_enabled: bool = False
     freq_anomaly_threshold: float = 0.5
     freq_window_size: int = 20

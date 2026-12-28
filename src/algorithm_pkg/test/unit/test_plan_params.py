@@ -113,18 +113,18 @@ def test_p3_defaults_are_documented_initial_values(measured):
 
     操作：构造 PlanParams()，读取 P3 字段。
     输入：默认参数。
-    预期：t_extrap_max=1.0、n_enter=2、n_exit=1、n_recover=3、
-          max_step_recover=0.2、n_recover_step=5、频率检测关闭、
+    预期：t_extrap_max=1.0、n_enter=5、n_exit=3、n_recover=8、
+          max_step_recover=0.08、n_recover_step=13、频率检测关闭、
           hold_point_source=last_valid、ego_timeout=1.0。
     """
     params = PlanParams()
 
     assert params.t_extrap_max == pytest.approx(1.0)
-    assert params.n_enter == 2
-    assert params.n_exit == 1
-    assert params.n_recover == 3
-    assert params.max_step_recover == pytest.approx(0.2)
-    assert params.n_recover_step == 5
+    assert params.n_enter == 5
+    assert params.n_exit == 3
+    assert params.n_recover == 8
+    assert params.max_step_recover == pytest.approx(0.08)
+    assert params.n_recover_step == 13
     assert params.freq_anomaly_enabled is False
     assert params.freq_anomaly_threshold == pytest.approx(0.5)
     assert params.freq_window_size == 20
@@ -225,20 +225,20 @@ def test_max_step_for_action_uses_override_or_fallback(measured):
     预期：TRACK/INTERCEPT/ATTACK 返回专用值；HOVER 和未知动作回落到兜底值。
     """
     params = PlanParams(
-        max_step=0.30,
-        max_step_track=0.225,
-        max_step_intercept=0.38,
-        max_step_attack=0.62,
+        max_step=0.12,
+        max_step_track=0.09,
+        max_step_intercept=0.152,
+        max_step_attack=0.248,
     )
-    assert params.max_step_for("TRACK") == pytest.approx(0.225)
-    assert params.max_step_for("PATROL") == pytest.approx(0.225)
-    assert params.max_step_for("intercept") == pytest.approx(0.38)
-    assert params.max_step_for(" Attack ") == pytest.approx(0.62)
-    assert params.max_step_for("HOVER") == pytest.approx(0.30)
-    assert params.max_step_for("UNKNOWN") == pytest.approx(0.30)
+    assert params.max_step_for("TRACK") == pytest.approx(0.09)
+    assert params.max_step_for("PATROL") == pytest.approx(0.09)
+    assert params.max_step_for("intercept") == pytest.approx(0.152)
+    assert params.max_step_for(" Attack ") == pytest.approx(0.248)
+    assert params.max_step_for("HOVER") == pytest.approx(0.12)
+    assert params.max_step_for("UNKNOWN") == pytest.approx(0.12)
 
     fallback = PlanParams(max_step=0.74)
     assert fallback.max_step_for("TRACK") == pytest.approx(0.74)
     assert fallback.max_step_for("ATTACK") == pytest.approx(0.74)
 
-    measured("TRACK 0.225 / INTERCEPT 0.38 / ATTACK 0.62 / 其他回落到 max_step")
+    measured("TRACK 0.09 / INTERCEPT 0.152 / ATTACK 0.248 / 其他回落到 max_step")
